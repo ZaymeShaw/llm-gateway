@@ -1,4 +1,4 @@
-# main.py
+# depends/main.py
 import asyncio
 import json
 import traceback
@@ -11,7 +11,8 @@ from sse_starlette import EventSourceResponse
 
 from get_logger import logger
 from config import SCENARIO_CONFIGS, REDIS_KEY_CUSTOM_PREFIX
-from redis_setup import init_redis_pool, get_redis_conn, load_lua_scripts_to_redis, redis_pool
+# Updated import:
+from redis_setup import init_redis_pool, get_redis_conn, load_lua_scripts_to_redis, shutdown_redis_pool
 from models import InferRequest
 from rate_limiter import RateLimiter
 
@@ -20,9 +21,10 @@ from rate_limiter import RateLimiter
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("应用启动：正在初始化资源...")
-    await init_redis_pool()
-
     try:
+        await init_redis_pool() # Initialize the pool
+
+        # Get connection for startup tasks AFTER pool initialization
         redis_conn_for_startup = await get_redis_conn()
         logger.info(
             "应用启动：正在重置所有场景的并发计数器...")
@@ -41,16 +43,20 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await load_lua_scripts_to_redis(redis_conn_for_startup)
     except redis_exceptions.ConnectionError as e:
         logger.critical(f"严重：启动时无法连接到Redis：{e}")
+        # Consider re-raising or exiting if Redis is critical for startup
+        raise
     except Exception as e:
         logger.critical(
             f"严重：启动时加载Lua脚本或重置计数器出错：{e}")
         logger.error(traceback.format_exc())
+        # Consider re-raising or exiting
+        raise
     yield
 
     logger.info("应用关闭：正在清理资源...")
-    if redis_pool:
-        await redis_pool.disconnect()
-        logger.info("Redis连接池已断开。")
+    # Use the new shutdown function from redis_setup
+    await shutdown_redis_pool()
+    logger.info("Redis连接池已通过 lifespan 清理。")
 
 
 # --- FastAPI应用设置 ---
@@ -72,13 +78,14 @@ async def release_background_task(limiter_instance: RateLimiter, acquired_info: 
     """Helper function for background task to call release_concurrency."""
     if acquired_info and acquired_info.get("keys_to_release"):
         await limiter_instance.release_concurrency(acquired_info["keys_to_release"])
-        # The detailed logging of counts is now inside release_concurrency.
-        # This log confirms the background task initiated the release.
         logger.info(
             f"BACKGROUND_TASK: Initiated release for keys: {acquired_info['keys_to_release']} (Original scenario: '{scenario_id_for_log}')")
-    elif acquired_info is None:
+    elif acquired_info is None: # Should now be acquired_info.get("status") == "limit_reached_not_raised" for S5 like cases
         logger.info(
-            f"BACKGROUND_TASK: No acquisition info, so no keys to release for original scenario '{scenario_id_for_log}'.")
+            f"BACKGROUND_TASK: No acquisition info with keys_to_release, so no keys to release for original scenario '{scenario_id_for_log}'. This might be due to raise_on_limit=False.")
+    elif not acquired_info.get("keys_to_release"): # Explicitly checking for empty keys_to_release
+        logger.info(
+            f"BACKGROUND_TASK: Acquisition info present but no keys_to_release (e.g. limit_reached_not_raised), no keys to release for original scenario '{scenario_id_for_log}'.")
 
 
 @app.post("/gateway/infer")
@@ -87,59 +94,60 @@ async def process_item_manual_control(request: Request, body_data: InferRequest,
     try:
         acquired_info = await limiter.acquire_concurrency(body_data.scenario_id)
 
-        # Add release task to background
-        # Pass the 'limiter' instance and necessary info to the background task wrapper
-        background_tasks.add_task(release_background_task, limiter, acquired_info, body_data.scenario_id)
+        # (raise_on_limit: False), acquired_info will have "status": "limit_reached_not_raised"
+        # and "keys_to_release": [] if the limit is hit.
+        # The background task should only run if keys were actually acquired.
+        if acquired_info.get("keys_to_release"):
+             background_tasks.add_task(release_background_task, limiter, acquired_info, body_data.scenario_id)
+        else:
+            logger.info(f"ENDPOINT_INFER: No keys acquired for scenario '{body_data.scenario_id}' (status: {acquired_info.get('status')}). No release task added.")
+
 
         effective_scenario_id = acquired_info["effective_scenario_id"]
         original_scenario_id = acquired_info["original_scenario_id"]
+        acquisition_status = acquired_info.get("status", "unknown") # Get status for response
 
         logger.info(
-            f"ENDPOINT_INFER: Processing for original_scenario_id='{original_scenario_id}', effective_scenario_id='{effective_scenario_id}'")
+            f"ENDPOINT_INFER: Processing for original_scenario_id='{original_scenario_id}', effective_scenario_id='{effective_scenario_id}', status='{acquisition_status}'")
 
+        # Construct a response
+        response_payload_base = {
+            "original_scenario_id": original_scenario_id,
+            "effective_scenario_id": effective_scenario_id,
+            "user_prompt": body_data.user_prompt,
+            "acquisition_status": acquisition_status
+        }
+
+        # mock 请求
         if body_data.stream:
             async def gen():
                 try:
-                    for i in range(10):  # Simulate work for stream
-                        await asyncio.sleep(0.1)  # Reduced sleep for faster testing if needed
-                        yield json.dumps({
-                            "message": f"Processing successful for effective scenario {effective_scenario_id} (original: {original_scenario_id}). Chunk {i + 1}",
-                            "original_scenario_id": original_scenario_id,
-                            "effective_scenario_id": effective_scenario_id,
-                            "user_prompt": body_data.user_prompt
-                        }, ensure_ascii=False)
+                    for i in range(10):
+                        await asyncio.sleep(0.1)
+                        chunk_data = response_payload_base.copy()
+                        chunk_data["message"] = f"Processing successful for effective scenario {effective_scenario_id} (original: {original_scenario_id}). Chunk {i + 1}"
+                        yield json.dumps(chunk_data, ensure_ascii=False)
                 finally:
-                    # This block might be useful if release needed to happen *after* stream,
-                    # but background task handles it upon successful acquisition.
                     logger.debug(f"Stream finished for original_scenario_id='{original_scenario_id}'")
-
             return EventSourceResponse(gen(), media_type="text/event-stream")
         else:
-            await asyncio.sleep(1)  # Reduced sleep for faster testing if needed
-
-            return {
-                "message": f"Processing successful for effective scenario {effective_scenario_id} (original: {original_scenario_id}).",
-                "original_scenario_id": original_scenario_id,
-                "effective_scenario_id": effective_scenario_id,
-                "user_prompt": body_data.user_prompt
-            }
+            await asyncio.sleep(1) # Simulate work
+            final_data = response_payload_base.copy()
+            final_data["message"] = f"Processing successful for effective scenario {effective_scenario_id} (original: {original_scenario_id})."
+            return final_data
 
     except HTTPException:
-        # Re-raise HTTPExceptions (like 429 Too Many Requests from acquire_concurrency)
-        # The background task for release won't run if acquire_concurrency fails here.
-        # If acquire_concurrency partially acquired something before failing (not current design),
-        # more complex cleanup would be needed.
         logger.warning(
             f"ENDPOINT_INFER: HTTPException for scenario '{body_data.scenario_id}'. Details in prior logs or client response.")
         raise
     except Exception as e:
         logger.error(f"ENDPOINT_INFER: Error for scenario '{body_data.scenario_id}': {e}")
         logger.error(traceback.format_exc())
-        # If acquired_info exists here, it means acquire_concurrency succeeded but a later part of the endpoint failed.
-        # The background task for release should still have been added.
+        # If acquired_info exists and has keys, a release might still be needed if the background task wasn't added
+        # or if the failure happened before task addition. However, with current structure,
+        # if acquire_concurrency succeeds, the task is added.
+        # If acquire_concurrency fails, it raises HTTPException and no acquired_info to release.
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Internal processing error.")
-    # No 'finally' block needed here for release if using background_tasks correctly,
-    # as the task is added upon successful acquisition.
 
 
 if __name__ == "__main__":
