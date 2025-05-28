@@ -1,93 +1,115 @@
 # test_rate_limiter_flow.py
 
 import asyncio
-import time # Added for synchronous sleep
-from typing import List, Any # Changed from httpx.Response to Any for responses list
+import time
+import os  # For file operations
+import json  # For writing test config
+from typing import List, Any, Dict
 
 import pytest
 import redis
-import redis.asyncio as aioredis # type: ignore
-from fastapi.testclient import TestClient # Changed import
+import redis.asyncio as aioredis
+from fastapi.testclient import TestClient
 
-from config import REDIS_URL, REDIS_KEY_CUSTOM_PREFIX, SCENARIO_CONFIGS #
-from main import app # FastAPI app instance #
+# Updated import: Use accessor functions
+from config import get_redis_url, get_redis_key_custom_prefix, get_scenario_configs, _get_effective_config_path, \
+    DEFAULT_CONFIG
+from main import app
 from redis_setup import load_lua_scripts_to_redis, SCRIPT_SHA_ATTEMPT as GLOBAL_SCRIPT_SHA_ATTEMPT, \
-    SCRIPT_SHA_RELEASE as GLOBAL_SCRIPT_SHA_RELEASE #
-
+    SCRIPT_SHA_RELEASE as GLOBAL_SCRIPT_SHA_RELEASE
 
 # --- Test Configuration ---
+
+# Path to the config file used by tests. Resolved by _get_effective_config_path.
+TEST_CONFIG_PATH = _get_effective_config_path()
+
+
+def write_test_config(config_data: Dict[str, Any]):
+    """Writes the given data to the test config file."""
+    # Ensure the directory exists
+    os.makedirs(os.path.dirname(TEST_CONFIG_PATH), exist_ok=True)
+    with open(TEST_CONFIG_PATH, 'w') as f:
+        json.dump(config_data, f, indent=2)
+    # Give a very short time for file system to update mtime, and for config module to pick it up on next call
+    time.sleep(0.05)
+
+
 @pytest.fixture(scope="function", autouse=True)
-async def clear_redis_keys_and_ensure_scripts_loaded(): # Still async due to aioredis
+async def manage_test_config_and_redis():
     """
-    Ensures Redis keys are cleared before each test and scripts are loaded.
-    Resets global script SHAs in redis_setup to ensure they are reloaded by the app context.
+    Writes a default config before each test, clears Redis, and ensures scripts are loaded.
+    Resets global script SHAs in redis_setup.
     """
     global GLOBAL_SCRIPT_SHA_ATTEMPT, GLOBAL_SCRIPT_SHA_RELEASE
-    # Reset global SHAs so they are reloaded by the app's lifespan startup logic or RateLimiter
-    GLOBAL_SCRIPT_SHA_ATTEMPT = None #
-    GLOBAL_SCRIPT_SHA_RELEASE = None #
+
+    # Write a clean, default config before each test
+    write_test_config(DEFAULT_CONFIG.copy())  # Use the same default as in config.py
+
+    GLOBAL_SCRIPT_SHA_ATTEMPT = None
+    GLOBAL_SCRIPT_SHA_RELEASE = None
 
     redis_client = None
     try:
-        redis_client = aioredis.from_url(REDIS_URL, decode_responses=True) #
+        # Use accessor for Redis URL
+        current_redis_url = get_redis_url()  # This will load config if changed
+        redis_client = aioredis.from_url(current_redis_url, decode_responses=True)
 
-        attempt_sha, release_sha = await load_lua_scripts_to_redis(redis_client) #
+        attempt_sha, release_sha = await load_lua_scripts_to_redis(redis_client)
         if not attempt_sha or not release_sha:
-            pytest.fail("Test fixture: Critical - Failed to load Lua scripts into Redis directly in fixture.") #
-        GLOBAL_SCRIPT_SHA_ATTEMPT = attempt_sha #
-        GLOBAL_SCRIPT_SHA_RELEASE = release_sha #
+            pytest.fail("Test fixture: Critical - Failed to load Lua scripts into Redis directly in fixture.")
+        GLOBAL_SCRIPT_SHA_ATTEMPT = attempt_sha
+        GLOBAL_SCRIPT_SHA_RELEASE = release_sha
 
-        keys_to_reset = [f"{REDIS_KEY_CUSTOM_PREFIX}{scenario_id}" for scenario_id in SCENARIO_CONFIGS.keys()] #
+        # Use accessors for config
+        scenario_configs = get_scenario_configs()  # This will load config if changed
+        redis_prefix = get_redis_key_custom_prefix()  # This will load config if changed
+        keys_to_reset = [f"{redis_prefix}{scenario_id}" for scenario_id in scenario_configs.keys()]
         if keys_to_reset:
-            await redis_client.delete(*keys_to_reset) #
+            await redis_client.delete(*keys_to_reset)
 
     except redis.exceptions.ConnectionError as e:
-        pytest.fail(f"Test fixture: Redis connection failed: {e}. Is Redis running at {REDIS_URL}?") #
+        pytest.fail(f"Test fixture: Redis connection failed: {e}. Is Redis running at {get_redis_url()}?")
     except Exception as e:
-        pytest.fail(f"Test fixture: Error during setup: {e}") #
+        pytest.fail(f"Test fixture: Error during setup: {e}")
     finally:
         if redis_client:
-            await redis_client.close() #
+            await redis_client.close()
+
+    yield  # Test runs here
+
+    # Clean up: optionally restore a very basic config or delete the test config file
+    # For now, just ensure next test gets a fresh DEFAULT_CONFIG
+    # os.remove(TEST_CONFIG_PATH) # If you want to remove it after each test
 
 
 @pytest.fixture(scope="function")
-def client() -> TestClient: # Changed fixture name and type
-    """Provides a TestClient for the FastAPI app."""
-    # The app's lifespan (including Redis init and script loading) will be triggered here
-    # when the TestClient is instantiated if app is passed directly.
+def client() -> TestClient:
     with TestClient(app) as c:
-        # Brief pause to allow lifespan to complete startup tasks if any are substantial.
-        # For TestClient, lifespan usually runs on first request or instantiation.
-        # This was 0.2, reduced to 0.1 as lifespan should be efficient
-        time.sleep(0.1)
+        time.sleep(0.1)  # Allow app lifespan to complete
         yield c
 
 
 def make_requests(client: TestClient, scenario_id: str, num_requests: int,
-                  prompt_prefix: str = "test", stream: bool = False) -> List[Any]: # Changed from httpx.Response
-    """Helper function to make multiple synchronous requests."""
+                  prompt_prefix: str = "test", stream: bool = False) -> List[Any]:
     responses = []
     for i in range(num_requests):
         try:
-            response = client.post("/gateway/infer", #
-                                   json={"scenario_id": scenario_id, "user_prompt": f"{prompt_prefix}_{i}", #
-                                         "stream": stream}, #
-                                   timeout=20.0) #
+            response = client.post("/gateway/infer",
+                                   json={"scenario_id": scenario_id, "user_prompt": f"{prompt_prefix}_{i}",
+                                         "stream": stream},
+                                   timeout=20.0)
             responses.append(response)
-        except Exception as e: # Catch potential exceptions during request
-            print(f"Warning: Request {i} for scenario {scenario_id} resulted in an exception: {e}") #
-            responses.append(e) # Append exception to be handled by analyze_responses or fail test
-
+        except Exception as e:
+            print(f"Warning: Request {i} for scenario {scenario_id} resulted in an exception: {e}")
+            responses.append(e)
+        time.sleep(0.01)  # Small delay between requests
     return responses
 
 
-def analyze_responses(responses: List[Any], expected_success_min: int, expected_success_max: int, # Changed type hint
+def analyze_responses(responses: List[Any], expected_success_min: int, expected_success_max: int,
                       expected_original_id: str, expected_effective_id_own: str,
                       expected_effective_id_overflow: str = None,
                       expect_all_200: bool = False):
-    """Analyzes responses for success counts and effective scenario IDs."""
-
-    # Separate actual responses from exceptions
     actual_responses = [r for r in responses if not isinstance(r, Exception)]
     exceptions = [r for r in responses if isinstance(r, Exception)]
 
@@ -95,282 +117,354 @@ def analyze_responses(responses: List[Any], expected_success_min: int, expected_
         exception_messages = "; ".join(str(e) for e in exceptions)
         pytest.fail(f"Encountered exceptions during requests for {expected_original_id}: {exception_messages}")
 
-
-    if expect_all_200: #
+    if expect_all_200:
         for r in actual_responses:
-            assert r.status_code == 200, f"Expected all responses to be 200 OK for {expected_original_id} (raise_on_limit:False), but got {r.status_code} for {r.url}. Response: {r.text}" #
-        successful_responses = actual_responses #
-        rate_limited_responses = [] #
-    else: #
-        successful_responses = [r for r in actual_responses if r.status_code == 200] #
-        rate_limited_responses = [r for r in actual_responses if r.status_code == 429] #
+            assert r.status_code == 200, f"Expected all responses to be 200 OK for {expected_original_id} (raise_on_limit:False), but got {r.status_code} for {r.url}. Response: {r.text}"
+        successful_responses = actual_responses
+        rate_limited_responses = []
+    else:
+        successful_responses = [r for r in actual_responses if r.status_code == 200]
+        rate_limited_responses = [r for r in actual_responses if r.status_code == 429]
 
         assert expected_success_min <= len(successful_responses) <= expected_success_max, \
-            f"Expected {expected_success_min}-{expected_success_max} successful (200 OK) requests for {expected_original_id}, got {len(successful_responses)}. Total actual responses: {len(actual_responses)}" #
+            f"Expected {expected_success_min}-{expected_success_max} successful (200 OK) requests for {expected_original_id}, got {len(successful_responses)}. Total actual responses: {len(actual_responses)}"
 
-        if len(successful_responses) < len(actual_responses): # Some were not 200 OK #
+        if len(successful_responses) < len(actual_responses):
             assert len(successful_responses) + len(rate_limited_responses) == len(actual_responses), \
-                f"Mismatch in response types for {expected_original_id}. Success (200): {len(successful_responses)}, RateLimited (429): {len(rate_limited_responses)}, Total actual responses: {len(actual_responses)}" #
+                f"Mismatch in response types for {expected_original_id}. Success (200): {len(successful_responses)}, RateLimited (429): {len(rate_limited_responses)}, Total actual responses: {len(actual_responses)}"
 
-    # Common validation for successful data (for 200 OK responses)
-    for res in successful_responses: # Only check JSON for actual 200 OKs #
-        if res.status_code == 200: #
+    for res in successful_responses:
+        if res.status_code == 200:
             try:
-                data = res.json() #
+                data = res.json()
             except Exception as e:
                 pytest.fail(
-                    f"Failed to parse JSON from 200 OK response for {expected_original_id}: {res.text}. Error: {e}") #
+                    f"Failed to parse JSON from 200 OK response for {expected_original_id}: {res.text}. Error: {e}")
 
-            assert data["original_scenario_id"] == expected_original_id #
-            if expected_effective_id_overflow: # Used if scenario could overflow #
-                assert data["effective_scenario_id"] in [expected_effective_id_own, expected_effective_id_overflow] #
-            else: # Used if scenario does not overflow or overflow target is self #
-                assert data["effective_scenario_id"] == expected_effective_id_own #
-
+            assert data["original_scenario_id"] == expected_original_id
+            if expected_effective_id_overflow:
+                assert data["effective_scenario_id"] in [expected_effective_id_own, expected_effective_id_overflow]
+            else:
+                assert data["effective_scenario_id"] == expected_effective_id_own
     return successful_responses, rate_limited_responses
 
 
 # --- Test Cases ---
-# Note: Concurrency is now simulated by rapid sequential requests with TestClient.
-# The server processes them one by one, but the rate limiting logic (Redis counters)
-# should still behave as expected across these calls.
 
-def test_scenario_s1_limits(client: TestClient): # Changed async_client to client, removed async
-    """Tests S1: min 20, extra 20 (can borrow from S2), overflows to S2. Max S1 can use = 20 (own) + 20 (from S2's min) = 40.""" #
-    num_requests_to_hit_limit = SCENARIO_CONFIGS["S1"]["min"] + SCENARIO_CONFIGS["S2"]["min"] # 20 + 20 = 40 #
-    num_requests_over_limit = num_requests_to_hit_limit + 5 #
+def test_scenario_s1_limits(client: TestClient):
+    scenario_id = "S1"
+    # Config accessors will get the latest (default) config written by the fixture
+    config_s1 = get_scenario_configs()[scenario_id]
+    config_s2 = get_scenario_configs()[config_s1["overflow_to_scenario"]]
 
-    responses = make_requests(client, "S1", num_requests_over_limit) # Removed await
+    assert not config_s1.get("raise_on_limit", True), "S1 must have raise_on_limit: False for this test"
 
-    successful_responses, _ = analyze_responses(
-        responses,
-        expected_success_min=num_requests_to_hit_limit, #
-        expected_success_max=num_requests_to_hit_limit, #
-        expected_original_id="S1", #
-        expected_effective_id_own="S1", #
-        expected_effective_id_overflow="S2"  # S1 can effectively use S2's capacity #
-    )
+    expected_acquired_slots = config_s1["min"] + min(config_s1["extra"], config_s2["min"])
+    num_total_requests = expected_acquired_slots + 5
 
-    s1_as_s1_count = 0 # Used S1's own min capacity #
-    s1_as_s2_count = 0 # Used S2's capacity via overflow #
-    for r in successful_responses:
-        data = r.json() #
-        if data["effective_scenario_id"] == "S1": #
-            s1_as_s1_count += 1 #
-        elif data["effective_scenario_id"] == "S2":  # This means S1 borrowed from S2 #
-            s1_as_s2_count += 1 #
-
-    assert s1_as_s1_count <= SCENARIO_CONFIGS["S1"]["min"]  # Max 20 from S1's own #
-    assert s1_as_s2_count <= SCENARIO_CONFIGS["S2"]["min"]  # Max 20 borrowed from S2's min #
-    assert s1_as_s1_count + s1_as_s2_count == num_requests_to_hit_limit #
-
-
-def test_scenario_s2_limits(client: TestClient): # Changed
-    """Tests S2: min 20, extra 20 (but no overflow_to_scenario). Effective max = 20 (its own min).""" #
-    num_requests_to_hit_limit = SCENARIO_CONFIGS["S2"]["min"]  # 20 #
-    num_requests_over_limit = num_requests_to_hit_limit + 5 #
-
-    responses = make_requests(client, "S2", num_requests_over_limit) # Changed
+    responses = make_requests(client, scenario_id, num_total_requests)
     analyze_responses(
         responses,
-        expected_success_min=num_requests_to_hit_limit, #
-        expected_success_max=num_requests_to_hit_limit, #
-        expected_original_id="S2", #
-        expected_effective_id_own="S2"  # Does not overflow #
+        expected_success_min=num_total_requests,
+        expected_success_max=num_total_requests,
+        expected_original_id=scenario_id,
+        expected_effective_id_own=scenario_id,
+        expected_effective_id_overflow=config_s1["overflow_to_scenario"],
+        expect_all_200=True
     )
 
-
-def test_scenario_s3_limits(client: TestClient): # Changed
-    """Tests S3: min 5, extra 60 (can borrow from S2), overflows to S2. Max S3 can use = 5 (own) + 20 (from S2's min) = 25.""" #
-    # S2: {"min": 20, "extra": 20} -> S2 lends from its min (20). #
-    num_requests_to_hit_limit = SCENARIO_CONFIGS["S3"]["min"] + SCENARIO_CONFIGS["S2"]["min"]  # 5 + 20 = 25 #
-    num_requests_over_limit = num_requests_to_hit_limit + 5 #
-
-    responses = make_requests(client, "S3", num_requests_over_limit) # Changed
-    successful_responses, _ = analyze_responses(
-        responses,
-        expected_success_min=num_requests_to_hit_limit, #
-        expected_success_max=num_requests_to_hit_limit, #
-        expected_original_id="S3", #
-        expected_effective_id_own="S3", #
-        expected_effective_id_overflow="S2" #
-    )
-    s3_as_s3_count = 0 #
-    s3_as_s2_count = 0 #
-    for r in successful_responses:
-        data = r.json() #
-        if data["effective_scenario_id"] == "S3": #
-            s3_as_s3_count += 1 #
-        elif data["effective_scenario_id"] == "S2": #
-            s3_as_s2_count += 1 #
-
-    assert s3_as_s3_count <= SCENARIO_CONFIGS["S3"]["min"] #
-    assert s3_as_s2_count <= SCENARIO_CONFIGS["S2"]["min"]  # S3 can borrow up to S2's min #
-    assert s3_as_s3_count + s3_as_s2_count == num_requests_to_hit_limit #
-
-
-def test_scenario_s4_limits(client: TestClient): # Changed
-    """Tests S4: min 0, extra 10 (no overflow_to_scenario). Effective max = 0.""" #
-    responses = make_requests(client, "S4", 5) # Changed #
-    analyze_responses(
-        responses,
-        expected_success_min=0, #
-        expected_success_max=0, #
-        expected_original_id="S4", #
-        expected_effective_id_own="S4" #
-    )
-    actual_responses = [r for r in responses if not isinstance(r, Exception)]
-    assert all(r.status_code == 429 for r in actual_responses) #
-
-
-def test_scenario_s5_limits_proceed_on_limit(client: TestClient): # Changed
-    """
-    Tests S5: min 10, extra 10 (unused for own capacity), raise_on_limit: False.
-    Effective max acquireable slots = 10 (its own min).
-    Requests beyond 10 should proceed (HTTP 200) but indicate limit was hit via 'acquisition_status'.
-    """
-    scenario_id = "S5" #
-    config_s5 = SCENARIO_CONFIGS[scenario_id] #
-    assert not config_s5.get("raise_on_limit", True), "S5 must have raise_on_limit: False for this test" #
-
-    min_s5 = config_s5["min"]  # 10 #
-    num_requests_total = min_s5 + 5  # 15 requests #
-
-    responses = make_requests(client, scenario_id, num_requests_total) # Changed
-
-    # With raise_on_limit: False, all requests should return HTTP 200
-    analyze_responses(
-        responses,
-        expected_success_min=num_requests_total,  # All are 200 #
-        expected_success_max=num_requests_total,  # All are 200 #
-        expected_original_id=scenario_id, #
-        expected_effective_id_own=scenario_id,  # No overflow, effective is self #
-        expect_all_200=True #
-    )
-
-    acquired_count = 0 #
-    limit_hit_proceed_count = 0 #
-
+    acquired_count = 0
+    limit_hit_proceed_count = 0
+    s1_as_s1_count = 0
+    s1_as_s2_count = 0
     actual_responses = [r for r in responses if not isinstance(r, Exception) and r.status_code == 200]
 
-    for res in actual_responses: # All responses are successful_responses here
-        data = res.json() #
-        assert data["original_scenario_id"] == scenario_id #
-        assert data["effective_scenario_id"] == scenario_id #
+    for res in actual_responses:
+        data = res.json()
+        assert data["original_scenario_id"] == scenario_id
+        status = data.get("acquisition_status")
+        effective_id = data.get("effective_scenario_id")
 
-        status = data.get("acquisition_status") #
-        if status == "acquired": #
-            acquired_count += 1 #
-        elif status == "limit_reached_not_raised": #
-            limit_hit_proceed_count += 1 #
+        if status == "acquired":
+            acquired_count += 1
+            if effective_id == scenario_id:
+                s1_as_s1_count += 1
+            elif effective_id == config_s1["overflow_to_scenario"]:
+                s1_as_s2_count += 1
+            else:
+                pytest.fail(
+                    f"Unexpected effective_scenario_id '{effective_id}' for S1 'acquired' status. Response: {data}")
+        elif status == "limit_reached_not_raised":
+            limit_hit_proceed_count += 1
+            assert effective_id == scenario_id, f"Effective ID for 'limit_reached_not_raised' should be original ID '{scenario_id}', got '{effective_id}'"
         else:
-            pytest.fail(f"Unexpected acquisition_status: '{status}' for S5. Response: {data}") #
+            pytest.fail(f"Unexpected acquisition_status: '{status}' for S1. Response: {data}")
 
-    assert acquired_count == min_s5, \
-        f"Expected {min_s5} 'acquired' responses for S5, got {acquired_count}" #
-    assert limit_hit_proceed_count == (num_requests_total - min_s5), \
-        f"Expected {num_requests_total - min_s5} 'limit_reached_not_raised' responses for S5, got {limit_hit_proceed_count}" #
+    assert acquired_count == expected_acquired_slots
+    assert limit_hit_proceed_count == (num_total_requests - expected_acquired_slots)
+    assert s1_as_s1_count <= config_s1["min"]
+    assert s1_as_s2_count <= min(config_s1["extra"], config_s2["min"])
+    assert s1_as_s1_count + s1_as_s2_count == expected_acquired_slots
 
-    # Verify Redis count for S5. After all requests and their background release tasks, it should be 0.
-    time.sleep(3)  # Allow ample time for background tasks (releases) to complete #
+    time.sleep(3)  # Allow for releases
 
     redis_sync_conn = None
     try:
-        redis_sync_conn = redis.from_url(REDIS_URL, decode_responses=True) # type: ignore #
-        s5_key = f"{REDIS_KEY_CUSTOM_PREFIX}{scenario_id}" #
-        s5_redis_count = int(redis_sync_conn.get(s5_key) or 0)  # type: ignore #
-        assert s5_redis_count == 0, \
-            f"Redis count for {s5_key} should be 0 after all acquired requests are released, but got {s5_redis_count}." #
+        redis_sync_conn = redis.from_url(get_redis_url(), decode_responses=True)  # type: ignore
+        s1_key = f"{get_redis_key_custom_prefix()}{scenario_id}"
+        s2_key = f"{get_redis_key_custom_prefix()}{config_s1['overflow_to_scenario']}"
+        s1_redis_count = int(redis_sync_conn.get(s1_key) or 0)  # type: ignore
+        s2_redis_count = int(redis_sync_conn.get(s2_key) or 0)  # type: ignore
+        assert s1_redis_count == 0
+        assert s2_redis_count == 0
     finally:
         if redis_sync_conn:
-            redis_sync_conn.close() #
+            redis_sync_conn.close()
 
 
-def test_invalid_scenario_id(client: TestClient): # Changed
-    """Tests request with an invalid scenario ID.""" #
-    response = client.post("/gateway/infer", #
-                                       json={"scenario_id": "S_INVALID", "user_prompt": "test_invalid"}) #
-    assert response.status_code == 400 #
-    assert "invalid or missing" in response.json()["detail"].lower() #
+def test_scenario_s2_limits(client: TestClient):
+    num_requests_to_hit_limit = get_scenario_configs()["S2"]["min"]
+    num_requests_over_limit = num_requests_to_hit_limit + 5
+
+    responses = make_requests(client, "S2", num_requests_over_limit)
+    analyze_responses(
+        responses,
+        expected_success_min=num_requests_to_hit_limit,
+        expected_success_max=num_requests_to_hit_limit,
+        expected_original_id="S2",
+        expected_effective_id_own="S2"
+    )
 
 
-def test_s1_and_s3_competing_for_s2_capacity(client: TestClient): # Changed
-    """
-    Tests interaction: S1 and S3 try to overflow to S2. S2 has min: 20.
-    S2 does not use its 'extra' for lending as it can't overflow itself.
-    """
-    s2_min_capacity = SCENARIO_CONFIGS["S2"]["min"]  # 20 #
+def test_scenario_s3_limits(client: TestClient):
+    s3_config = get_scenario_configs()["S3"]
+    s2_config = get_scenario_configs()[s3_config["overflow_to_scenario"]]  # S2
 
-    # Step 1: Concurrently fill S2's min capacity using S1 (which overflows to S2)
-    # S1 has min 20. It will use its own 20, then try to borrow 20 from S2.
-    # We send 20 requests for S1; these should use S1's own 'min'.
-    print("Phase 1: Saturating S1's own 'min' capacity...") #
-    s1_phase1_responses = make_requests(client, "S1", SCENARIO_CONFIGS["S1"]["min"], # Changed #
-                                                               prompt_prefix="s1_phase1") #
+    # S3 can borrow up to its 'extra' from S2's 'min'
+    # However, the Lua script logic implies S2 cannot lend its 'extra'.
+    # S2's 'min' is the borrowable amount.
+    borrowable_from_s2 = min(s3_config["extra"], s2_config["min"])
+    num_requests_to_hit_limit = s3_config["min"] + borrowable_from_s2  # 5 + min(10, 20) = 15 with default S3 extra 10
+    # S3 extra 10 (from default config file), S2 min 20. So min(10,20)=10. 5+10=15
+    # Original test had S3 extra: 60, so 5 + min(60,20) = 25.
+    # The default S3 has extra:10, overflow_to_scenario:S2
+    # The default S2 has min:20
+    # So, S3 can use its 5. S3 can borrow 10 from S2. Total 15.
+
+    num_requests_over_limit = num_requests_to_hit_limit + 5
+
+    responses = make_requests(client, "S3", num_requests_over_limit)
+    successful_responses, _ = analyze_responses(
+        responses,
+        expected_success_min=num_requests_to_hit_limit,
+        expected_success_max=num_requests_to_hit_limit,
+        expected_original_id="S3",
+        expected_effective_id_own="S3",
+        expected_effective_id_overflow="S2"
+    )
+    s3_as_s3_count = 0
+    s3_as_s2_count = 0
+    for r in successful_responses:
+        data = r.json()
+        if data["effective_scenario_id"] == "S3":
+            s3_as_s3_count += 1
+        elif data["effective_scenario_id"] == "S2":
+            s3_as_s2_count += 1
+
+    assert s3_as_s3_count <= s3_config["min"]
+    assert s3_as_s2_count <= borrowable_from_s2
+    assert s3_as_s3_count + s3_as_s2_count == num_requests_to_hit_limit
+
+
+def test_scenario_s4_limits(client: TestClient):
+    responses = make_requests(client, "S4", 5)
+    analyze_responses(
+        responses,
+        expected_success_min=0,
+        expected_success_max=0,
+        expected_original_id="S4",
+        expected_effective_id_own="S4"
+    )
+    actual_responses = [r for r in responses if not isinstance(r, Exception)]
+    assert all(r.status_code == 429 for r in actual_responses)
+
+
+def test_scenario_s5_limits_proceed_on_limit(client: TestClient):
+    scenario_id = "S5"
+    config_s5 = get_scenario_configs()[scenario_id]
+    assert not config_s5.get("raise_on_limit", True), "S5 must have raise_on_limit: False for this test"
+
+    min_s5 = config_s5["min"]
+    num_requests_total = min_s5 + 5
+
+    responses = make_requests(client, scenario_id, num_requests_total)
+    analyze_responses(
+        responses,
+        expected_success_min=num_requests_total,
+        expected_success_max=num_requests_total,
+        expected_original_id=scenario_id,
+        expected_effective_id_own=scenario_id,
+        expect_all_200=True
+    )
+
+    acquired_count = 0
+    limit_hit_proceed_count = 0
+    actual_responses = [r for r in responses if not isinstance(r, Exception) and r.status_code == 200]
+
+    for res in actual_responses:
+        data = res.json()
+        assert data["original_scenario_id"] == scenario_id
+        assert data["effective_scenario_id"] == scenario_id
+        status = data.get("acquisition_status")
+        if status == "acquired":
+            acquired_count += 1
+        elif status == "limit_reached_not_raised":
+            limit_hit_proceed_count += 1
+        else:
+            pytest.fail(f"Unexpected acquisition_status: '{status}' for S5. Response: {data}")
+
+    assert acquired_count == min_s5
+    assert limit_hit_proceed_count == (num_requests_total - min_s5)
+
+    time.sleep(3)
+    redis_sync_conn = None
+    try:
+        redis_sync_conn = redis.from_url(get_redis_url(), decode_responses=True)  # type: ignore
+        s5_key = f"{get_redis_key_custom_prefix()}{scenario_id}"
+        s5_redis_count = int(redis_sync_conn.get(s5_key) or 0)  # type: ignore
+        assert s5_redis_count == 0
+    finally:
+        if redis_sync_conn:
+            redis_sync_conn.close()
+
+
+def test_invalid_scenario_id(client: TestClient):
+    response = client.post("/gateway/infer",
+                           json={"scenario_id": "S_INVALID", "user_prompt": "test_invalid"})
+    assert response.status_code == 400
+    assert "invalid or missing" in response.json()["detail"].lower()
+
+
+def test_s1_and_s3_competing_for_s2_capacity(client: TestClient):
+    s1_config = get_scenario_configs()["S1"]
+    s2_config = get_scenario_configs()["S2"]
+    s3_config = get_scenario_configs()["S3"]
+
+    s2_min_capacity = s2_config["min"]  # 20
+
+    # Phase 1: Saturate S1's own 'min' capacity
+    print("Phase 1: Saturating S1's own 'min' capacity...")
+    s1_phase1_responses = make_requests(client, "S1", s1_config["min"], prompt_prefix="s1_phase1")
     s1_phase1_successful = [r for r in s1_phase1_responses if
-                            not isinstance(r, Exception) and r.status_code == 200 and r.json()["effective_scenario_id"] == "S1"] #
-    assert len(s1_phase1_successful) == SCENARIO_CONFIGS["S1"][ #
-        "min"], f"Failed to fill S1's own min capacity. Got {len(s1_phase1_successful)}" #
+                            not isinstance(r, Exception) and r.status_code == 200 and r.json()[
+                                "effective_scenario_id"] == "S1" and r.json()["acquisition_status"] == "acquired"]
+    assert len(s1_phase1_successful) == s1_config["min"]
 
-    # Step 2: Now send more S1 requests to make S1 borrow from S2, filling S2's lendable (min) capacity.
-    # S1 will attempt to borrow up to its 'extra' (20) from S2. S2 will lend up to its 'min' (20).
-    print(f"Phase 2: S1 attempting to borrow {s2_min_capacity} from S2...") #
-    s1_phase2_responses = make_requests(client, "S1", s2_min_capacity, # Changed #
-                                                               prompt_prefix="s1_phase2_borrow") #
+    # Phase 2: S1 borrows from S2, filling S2's lendable (min) capacity.
+    # S1 can borrow min(S1_extra, S2_min)
+    s1_can_borrow_from_s2 = min(s1_config["extra"], s2_config["min"])  # min(20, 20) = 20
+    print(f"Phase 2: S1 attempting to borrow {s1_can_borrow_from_s2} from S2...")
+    s1_phase2_responses = make_requests(client, "S1", s1_can_borrow_from_s2, prompt_prefix="s1_phase2_borrow")
     s1_phase2_borrowed_from_s2 = [r for r in s1_phase2_responses if
-                                  not isinstance(r, Exception) and r.status_code == 200 and r.json()["effective_scenario_id"] == "S2"] #
-    assert len(s1_phase2_borrowed_from_s2) == s2_min_capacity, \
-        f"S1 failed to borrow {s2_min_capacity} slots from S2. Borrowed {len(s1_phase2_borrowed_from_s2)}." #
+                                  not isinstance(r, Exception) and r.status_code == 200 and r.json()[
+                                      "effective_scenario_id"] == "S2" and r.json()["acquisition_status"] == "acquired"]
+    assert len(s1_phase2_borrowed_from_s2) == s1_can_borrow_from_s2
 
-    # At this point: S1 has used its 20 'min'. S2 has lent its 20 'min' to S1. S2 should be full for borrowing.
+    # At this point, S2 has lent s1_can_borrow_from_s2 slots (20 slots).
+    # S2's lendable capacity (its min) is now fully utilized by S1.
 
-    # Step 3: Try S3 (min 5, extra 60, overflows to S2)
-    # S3 should only be able_to use its own 'min' (5) because S2 is now full for lending.
-    print("Phase 3: Testing S3 after S1 has utilized S2's borrowable capacity...") #
-    s3_requests_after_s2_full = make_requests(client, "S3", # Changed #
-                                                                     SCENARIO_CONFIGS["S3"]["min"] + 5, #
-                                                                     prompt_prefix="s3_after_s2_full") #
+    # Phase 3: Test S3 after S1 has utilized S2's borrowable capacity.
+    # S3 should only be able to use its own 'min' (5) because S2 is full for lending.
+    print("Phase 3: Testing S3 after S1 has utilized S2's borrowable capacity...")
+    s3_requests_after_s2_full = make_requests(client, "S3", s3_config["min"] + 5, prompt_prefix="s3_after_s2_full")
 
-    s3_successful_responses = [r for r in s3_requests_after_s2_full if not isinstance(r, Exception) and r.status_code == 200] #
-    s3_using_own_min_count = 0 #
-    s3_using_s2_count = 0 #
+    s3_successful_responses = [r for r in s3_requests_after_s2_full if
+                               not isinstance(r, Exception) and r.status_code == 200]
+    s3_using_own_min_count = 0
+    s3_using_s2_count = 0
 
     for r in s3_successful_responses:
-        data = r.json() #
-        assert data["original_scenario_id"] == "S3" #
-        if data["effective_scenario_id"] == "S3": #
-            s3_using_own_min_count += 1 #
-        elif data["effective_scenario_id"] == "S2": #
-            s3_using_s2_count += 1 #
+        data = r.json()
+        assert data["original_scenario_id"] == "S3"
+        if data["acquisition_status"] == "acquired":
+            if data["effective_scenario_id"] == "S3":
+                s3_using_own_min_count += 1
+            elif data["effective_scenario_id"] == "S2":
+                s3_using_s2_count += 1
 
-    assert s3_using_own_min_count <= SCENARIO_CONFIGS["S3"]["min"], \
-        f"S3 should use at most its own min ({SCENARIO_CONFIGS['S3']['min']}) when S2 is full. Got {s3_using_own_min_count} using S3." #
-    assert s3_using_s2_count == 0, \
-        f"S3 should not be able to borrow from S2 as S2 is full. Got {s3_using_s2_count} borrowing from S2." #
-    assert len(s3_successful_responses) == SCENARIO_CONFIGS["S3"]["min"], \
-        f"S3 should only get {SCENARIO_CONFIGS['S3']['min']} successful requests (its own min). Got {len(s3_successful_responses)}" #
+    assert s3_using_own_min_count <= s3_config["min"]
+    assert s3_using_s2_count == 0  # S2 should be full for lending
+    total_s3_acquired = s3_using_own_min_count + s3_using_s2_count
+    assert total_s3_acquired == s3_config["min"]
 
-    # Step 4: Try more S1 requests. S1 should also be limited to its own capacity (already full)
-    # and unable to borrow further from S2.
-    print("Phase 4: Testing S1 again after S2 is full...") #
-    s1_requests_after_s2_full = make_requests(client, "S1", 5, # Changed #
-                                                                     prompt_prefix="s1_after_s2_full_again") #
-    s1_successful_again_count = sum(1 for r in s1_requests_after_s2_full if not isinstance(r, Exception) and r.status_code == 200) #
+    # Phase 4: Test S1 again. Should be 'limit_reached_not_raised'.
+    print("Phase 4: Testing S1 again after S2 is full...")
+    s1_requests_after_s2_full = make_requests(client, "S1", 5, prompt_prefix="s1_after_s2_full_again")
+    s1_acquired_again_count = 0
+    s1_limit_reached_again_count = 0
+    for r in s1_requests_after_s2_full:
+        if not isinstance(r, Exception) and r.status_code == 200:
+            data = r.json()
+            if data["acquisition_status"] == "acquired":
+                s1_acquired_again_count += 1
+            elif data["acquisition_status"] == "limit_reached_not_raised":
+                s1_limit_reached_again_count += 1
 
-    assert s1_successful_again_count == 0, \
-        f"S1 should not get any more successful slots as its own min is full and S2 is full for borrowing. Got {s1_successful_again_count}" #
+    assert s1_acquired_again_count == 0
+    assert s1_limit_reached_again_count == 5
 
-    # Clean up by releasing all holds (implicitly done by background tasks finishing, wait for them)
-    time.sleep(5)  # Wait for all background release tasks from all phases #
+    time.sleep(6)
     redis_sync_conn = None
     try:
-        redis_sync_conn = redis.from_url(REDIS_URL, decode_responses=True) # type: ignore #
-        s1_key = f"{REDIS_KEY_CUSTOM_PREFIX}S1" #
-        s2_key = f"{REDIS_KEY_CUSTOM_PREFIX}S2" #
-        s3_key = f"{REDIS_KEY_CUSTOM_PREFIX}S3" #
-        assert (redis_sync_conn.get(s1_key) or "0") == "0"  # type: ignore #
-        assert (redis_sync_conn.get(s2_key) or "0") == "0"  # type: ignore #
-        assert (redis_sync_conn.get(s3_key) or "0") == "0"  # type: ignore #
+        redis_sync_conn = redis.from_url(get_redis_url(), decode_responses=True)  # type: ignore
+        redis_prefix = get_redis_key_custom_prefix()
+        s1_key, s2_key, s3_key = f"{redis_prefix}S1", f"{redis_prefix}S2", f"{redis_prefix}S3"
+        assert (redis_sync_conn.get(s1_key) or "0") == "0"  # type: ignore
+        assert (redis_sync_conn.get(s2_key) or "0") == "0"  # type: ignore
+        assert (redis_sync_conn.get(s3_key) or "0") == "0"  # type: ignore
     finally:
         if redis_sync_conn:
-            redis_sync_conn.close() #
+            redis_sync_conn.close()
+
+
+def test_config_hot_reload(client: TestClient):
+    """Tests if changes to config.json are picked up."""
+    scenario_id = "S1"
+    original_s1_min = get_scenario_configs()[scenario_id]["min"]  # Should be 20 from DEFAULT_CONFIG
+
+    # Make one successful request with original config
+    response1 = client.post("/gateway/infer", json={"scenario_id": scenario_id, "user_prompt": "hotreload_test1"})
+    assert response1.status_code == 200
+    data1 = response1.json()
+    assert data1["acquisition_status"] == "acquired"
+
+    # Modify config.json on the fly: Change S1's min to 0, making it always try to overflow or hit limit
+    new_config_data = DEFAULT_CONFIG.copy()  # Start with a fresh copy of defaults
+    new_config_data["SCENARIO_CONFIGS"][scenario_id]["min"] = 0
+    new_config_data["SCENARIO_CONFIGS"][scenario_id]["extra"] = 0  # Also remove extra to simplify
+    new_config_data["SCENARIO_CONFIGS"][scenario_id]["raise_on_limit"] = True  # Change to True to see 429
+
+    write_test_config(new_config_data)
+
+    # Allow a moment for the config to be reloaded on the next accessor call
+    # The `load_config_if_changed` is called by accessors which are used by RateLimiter
+    # The `write_test_config` already includes a small sleep.
+
+    # Make requests for S1. Now it should have min=0, extra=0, raise_on_limit=True
+    # So, it should immediately hit the limit and raise 429 if it cannot overflow to S2 (S2 has min 20)
+    # If S1 min=0, extra=0, it won't use its own, won't borrow.
+    # The Lua script: if current_scenario_val (0) < scenario_min (0) is false.
+    # No overflow target defined for S1 in terms of its *own* extra being used for *itself*.
+    # The "extra" in S1 is for borrowing *from* S2.
+    # If S1 min=0, extra (to borrow) = 20 (from default), overflow to S2.
+    # It will try to borrow from S2. Let's make S2 full first, or simpler, make S1 not overflow for this sub-test.
+
+    new_config_data["SCENARIO_CONFIGS"][scenario_id]["overflow_to_scenario"] = None  # S1 cannot overflow
+    write_test_config(new_config_data)
+
+    # Now S1 has min=0, extra=0 (implicitly for itself), no overflow, raise_on_limit=True
+    response2 = client.post("/gateway/infer", json={"scenario_id": scenario_id, "user_prompt": "hotreload_test2"})
+    assert response2.status_code == 429  # Expecting rate limit as min is 0 and no overflow
+
+    # Restore original config for other tests by letting the fixture handle it
+    # (manage_test_config_and_redis will run on next test setup)

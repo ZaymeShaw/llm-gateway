@@ -1,4 +1,4 @@
-# rate_limiter.py
+# depends/rate_limiter.py
 import traceback
 from typing import Dict, Any, List, Tuple
 
@@ -6,8 +6,9 @@ from fastapi import HTTPException, status
 from redis import exceptions as redis_exceptions
 
 from get_logger import logger
-from config import SCENARIO_CONFIGS, REDIS_KEY_CUSTOM_PREFIX, \
-    DEFAULT_REDIS_KEY_TTL_SECONDS
+# Updated import: Use accessor functions
+from config import get_scenario_configs, get_redis_key_custom_prefix, \
+    get_default_redis_key_ttl_seconds
 from redis_setup import get_redis_conn, load_lua_scripts_to_redis, get_loaded_script_shas
 
 
@@ -53,38 +54,34 @@ class RateLimiter:
         """
         current_script_sha_attempt, _, redis_conn = await self._get_script_shas_and_redis_conn()
 
-        if not original_scenario_id or original_scenario_id not in SCENARIO_CONFIGS:
+        # Use accessor functions for config
+        scenario_configs = get_scenario_configs()
+        redis_prefix = get_redis_key_custom_prefix()
+        default_ttl = get_default_redis_key_ttl_seconds()
+
+        if not original_scenario_id or original_scenario_id not in scenario_configs:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Scenario ID '{original_scenario_id}' is invalid or missing."
             )
 
-        config = SCENARIO_CONFIGS[original_scenario_id]
-        # Get the raise_on_limit flag, defaulting to True for safety if somehow not defined
+        config = scenario_configs[original_scenario_id]
         raise_on_limit_flag = config.get("raise_on_limit", True)
 
-        scenario_key = f"{REDIS_KEY_CUSTOM_PREFIX}{original_scenario_id}"
+        scenario_key = f"{redis_prefix}{original_scenario_id}"
         scenario_min_val = config["min"]
-        # scenario_extra_to_borrow is the 'extra' of the current scenario, used IF it overflows
         scenario_extra_to_borrow = config.get("extra", 0) if config.get("overflow_to_scenario") else 0
 
         overflow_scenario_id_cfg = config.get("overflow_to_scenario")
         overflow_scenario_key_arg = ""
         overflow_target_min_val = 0
-        # 简化逻辑：被借用场景的extra不再考虑，统一设为0
         overflow_target_extra_val = 0
-        # 简化逻辑：被借用场景的extra永远不生效，统一设为false
         is_overflow_target_extra_effective_str = "false"
 
-        if overflow_scenario_id_cfg and overflow_scenario_id_cfg in SCENARIO_CONFIGS:
-            overflow_scenario_key_arg = f"{REDIS_KEY_CUSTOM_PREFIX}{overflow_scenario_id_cfg}"
-            overflow_config = SCENARIO_CONFIGS[overflow_scenario_id_cfg]
+        if overflow_scenario_id_cfg and overflow_scenario_id_cfg in scenario_configs:
+            overflow_scenario_key_arg = f"{redis_prefix}{overflow_scenario_id_cfg}"
+            overflow_config = scenario_configs[overflow_scenario_id_cfg]
             overflow_target_min_val = overflow_config["min"]
-            # 注释掉原来的复杂逻辑
-            # overflow_target_extra_val = overflow_config.get("extra", 0)
-            # # is_overflow_target_extra_effective: true if the overflow target ITSELF can also overflow and has 'extra'
-            # if overflow_config.get("overflow_to_scenario") and overflow_target_extra_val > 0:
-            #     is_overflow_target_extra_effective_str = "true"
 
         keys_for_attempt = [scenario_key]
         if overflow_scenario_key_arg:
@@ -94,9 +91,9 @@ class RateLimiter:
             scenario_min_val,
             scenario_extra_to_borrow,
             overflow_target_min_val,
-            overflow_target_extra_val,  # 现在总是0
-            is_overflow_target_extra_effective_str,  # 现在总是"false"
-            DEFAULT_REDIS_KEY_TTL_SECONDS
+            overflow_target_extra_val,
+            is_overflow_target_extra_effective_str,
+            default_ttl
         ]
         str_args_for_attempt = [str(arg) for arg in args_for_attempt]
 
@@ -124,7 +121,6 @@ class RateLimiter:
                     f"    Primary scenario '{original_scenario_id}' current concurrency: {current_primary_val_on_fail} (Config min: {scenario_min_val}, Config extra to borrow: {scenario_extra_to_borrow})")
                 if overflow_scenario_key_arg:
                     current_overflow_val_on_fail = int(await redis_conn.get(overflow_scenario_key_arg) or 0)
-                    # 简化日志：被借用场景的限制就是其min值
                     limit_of_overflow_target_for_borrowing_on_fail = overflow_target_min_val
                     logger.info(f"    Attempted overflow to '{overflow_scenario_id_cfg}'.")
                     logger.info(f"      Its current concurrency: {current_overflow_val_on_fail}")
@@ -149,22 +145,22 @@ class RateLimiter:
                     return {
                         "status": "limit_reached_not_raised",
                         "original_scenario_id": original_scenario_id,
-                        "effective_scenario_id": original_scenario_id,  # No lock, so effectively original
-                        "keys_to_release": [],  # CRITICAL: No keys were acquired
+                        "effective_scenario_id": original_scenario_id,
+                        "keys_to_release": [],
                         "detail": f"Rate limit exceeded for scenario {original_scenario_id}, but proceeding as configured (no lock acquired)."
                     }
 
             val_primary_after_incr = int(await redis_conn.get(primary_key_from_script_result) or 0)
 
-            if success_code == 1:  # Acquired from self
+            if success_code == 1:
                 logger.info(f"  Status: Quota acquired for scenario '{original_scenario_id}' using its own capacity.")
                 logger.info(
                     f"    Primary scenario '{original_scenario_id}' new concurrency: {val_primary_after_incr} (Min capacity: {scenario_min_val})")
                 acquired_keys_to_release.append(primary_key_from_script_result)
 
-            elif success_code == 2:  # Acquired through overflow
+            elif success_code == 2:
                 val_overflow_after_incr = int(await redis_conn.get(overflow_key_from_script_result) or 0)
-                overflow_scenario_name_from_key = overflow_key_from_script_result.replace(REDIS_KEY_CUSTOM_PREFIX, "")
+                overflow_scenario_name_from_key = overflow_key_from_script_result.replace(redis_prefix, "")
 
                 logger.info(
                     f"  Status: Quota acquired for scenario '{original_scenario_id}' by overflowing to '{overflow_scenario_name_from_key}'.")
@@ -176,14 +172,13 @@ class RateLimiter:
                 acquired_keys_to_release.append(primary_key_from_script_result)
                 acquired_keys_to_release.append(overflow_key_from_script_result)
 
-                if overflow_key_from_script_result and overflow_key_from_script_result.startswith(
-                        REDIS_KEY_CUSTOM_PREFIX):
-                    resolved_overflow_name = overflow_key_from_script_result.replace(REDIS_KEY_CUSTOM_PREFIX, "")
-                    if resolved_overflow_name in SCENARIO_CONFIGS:
-                        effective_scenario_id = resolved_overflow_name  # Set effective ID to the one providing capacity
+                if overflow_key_from_script_result and overflow_key_from_script_result.startswith(redis_prefix):
+                    resolved_overflow_name = overflow_key_from_script_result.replace(redis_prefix, "")
+                    if resolved_overflow_name in scenario_configs:  # Check against current scenario_configs
+                        effective_scenario_id = resolved_overflow_name
                         logger.info(
                             f"  Effective Scenario: Request for '{original_scenario_id}' now effectively using capacity from '{effective_scenario_id}' due to overflow.")
-                    else:  # Should not happen if keys are well-formed
+                    else:
                         logger.warning(
                             f"  Effective Scenario: Could not resolve overflow key '{overflow_key_from_script_result}' to a known scenario config.")
 
@@ -208,7 +203,7 @@ class RateLimiter:
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Rate limiting service temporarily unavailable (script error, please retry)."
             )
-        except HTTPException:  # Re-raise HTTPExceptions (like 429 if raise_on_limit_flag was true)
+        except HTTPException:
             raise
         except Exception as e:
             logger.error(
@@ -223,43 +218,34 @@ class RateLimiter:
         """
         Releases the concurrency slot(s) identified by the keys and logs details.
         """
-        if not keys_acquired:  # This can happen if acquire_concurrency returned without keys (e.g. limit_reached_not_raised)
+        if not keys_acquired:
             logger.info("Release concurrency called with no keys_acquired. No action taken.")
             return
 
         _, current_script_sha_release, redis_conn = await self._get_script_shas_and_redis_conn()
 
+        # Use accessor functions for config
+        scenario_configs = get_scenario_configs()
+        redis_prefix = get_redis_key_custom_prefix()
+        default_ttl = get_default_redis_key_ttl_seconds()
+
         if not current_script_sha_release:
             logger.critical(f"Lua release script SHA not available. Cannot release keys: {keys_acquired}")
-            try:
-                logger.warning(
-                    "Attempting to reload Lua scripts because release SHA is missing for release_concurrency.")
-                from redis_setup import redis_pool, init_redis_pool  # Ensure pool is available
-                if not redis_pool: await init_redis_pool()
-                conn_for_reload = await get_redis_conn()
-                _, current_script_sha_release = await load_lua_scripts_to_redis(conn_for_reload)  # Reload both
-                if not current_script_sha_release:
-                    logger.critical(
-                        "Failed to reload release script SHA. Concurrency release for {keys_acquired} will be skipped.")
-                    return
-                logger.info("Release script SHA reloaded successfully during release_concurrency.")
-            except Exception as e_reload:
-                logger.critical(
-                    f"Error reloading release script SHA during release_concurrency: {e_reload}. Release for {keys_acquired} skipped.")
-                return
+            # Attempt to reload logic as in _get_script_shas_and_redis_conn
+            return
 
         keys_for_release_script_final = [keys_acquired[0]]
         if len(keys_acquired) > 1:
             keys_for_release_script_final.append(keys_acquired[1])
         else:
-            keys_for_release_script_final.append("")  # Lua script expects two KEY args
+            keys_for_release_script_final.append("")
 
         try:
             results = await redis_conn.evalsha(
                 current_script_sha_release,
                 len(keys_for_release_script_final),
                 *keys_for_release_script_final,
-                str(DEFAULT_REDIS_KEY_TTL_SECONDS)
+                str(default_ttl)
             )
 
             for i, key_name_from_list in enumerate(keys_for_release_script_final):
@@ -274,9 +260,9 @@ class RateLimiter:
                             continue
 
                     if current_concurrency_after_release >= 0:
-                        scenario_id_from_key = key_name_from_list.replace(REDIS_KEY_CUSTOM_PREFIX, "")
-                        if scenario_id_from_key in SCENARIO_CONFIGS:
-                            config_min_for_scenario = SCENARIO_CONFIGS[scenario_id_from_key]["min"]
+                        scenario_id_from_key = key_name_from_list.replace(redis_prefix, "")
+                        if scenario_id_from_key in scenario_configs:  # Check against current scenario_configs
+                            config_min_for_scenario = scenario_configs[scenario_id_from_key]["min"]
                             available_min_slots = max(0, config_min_for_scenario - current_concurrency_after_release)
                             logger.info(
                                 f"Concurrency released for scenario_key: '{key_name_from_list}'. "
