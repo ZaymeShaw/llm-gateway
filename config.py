@@ -9,7 +9,7 @@ _config_data_store: Dict[str, Any] = {}
 _last_config_mtime: float = 0.0
 # This path assumes the application's Current Working Directory (CWD) is the parent of 'depends'.
 # If running tests or scripts directly from 'depends/', this might need adjustment or be handled by how tests set CWD.
-_default_config_file_path: str = "depends/config.json"
+_default_config_file_path: str = "./config.json"
 
 # --- Default configuration (used if file is missing on first load or decode error) ---
 DEFAULT_CONFIG = {

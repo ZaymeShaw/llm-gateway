@@ -87,6 +87,9 @@ async def process_item_manual_control(request: Request, body_data: InferRequest,
         # The acquire_concurrency method will internally use the new config accessors
         acquired_info = await limiter.acquire_concurrency(body_data.scenario_id)
 
+        if acquired_info is None:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"{body_data.scenario_id} 不存在")
+
         if acquired_info.get("keys_to_release"):
             background_tasks.add_task(release_background_task, limiter, acquired_info, body_data.scenario_id)
         else:
@@ -143,8 +146,6 @@ if __name__ == "__main__":
 
     if sys.platform == "win32" and sys.version_info >= (3, 8):
         asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
-    # If running this file directly (e.g. python depends/main.py from project root)
-    # CWD will be project_root. 'depends.main:app' tells uvicorn where to find app.
-    # The config file path in config.py ("depends/config.json") should be correct.
-    uvicorn.run("depends.main:app", host="0.0.0.0", port=8000,
+    # The config file path in config.py ("config.json") should be correct.
+    uvicorn.run("main:app", host="0.0.0.0", port=8000,
                 reload=False)  # Use uvicorn's reload if desired for code, not for config.json
