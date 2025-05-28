@@ -1,7 +1,6 @@
 # lua_scripts.py
 
 # --- Lua脚本 ---
-# --- Lua Scripts ---
 
 LUA_SCRIPT_ATTEMPT_INCREMENT: str = """
 -- KEYS[1]: scenario_key (例如: llm_gateway_limit_S1)
@@ -78,7 +77,7 @@ if #KEYS > 1 then
 end
 local ttl = tonumber(ARGV[1])
 
-local new_val1 = -1 -- Default if key1 is not processed or does not exist for DECR
+local new_val1 = -1 -- 如果key1未处理或不存在以进行DECR，则为默认值
 local val1_exists = redis.call('EXISTS', key1)
 if val1_exists == 1 then
     local current_val1 = tonumber(redis.call('GET', key1) or 0)
@@ -90,13 +89,13 @@ if val1_exists == 1 then
             redis.call('EXPIRE', key1, ttl) -- 如果计数 > 0，刷新TTL
         end
     else
-        new_val1 = current_val1 -- Already 0 or less (though should not be less)
+        new_val1 = current_val1 -- 已经是0或更小 (虽然不应该小于0)
     end
 else
-    new_val1 = 0 -- Key does not exist, effectively count is 0
+    new_val1 = 0 -- 键不存在，有效计数为0
 end
 
-local new_val2 = -1 -- Default if key2 is not processed or does not exist for DECR
+local new_val2 = -1 -- 如果key2未处理或不存在以进行DECR，则为默认值
 if key2 ~= "" then
     local val2_exists = redis.call('EXISTS', key2)
     if val2_exists == 1 then
@@ -109,10 +108,10 @@ if key2 ~= "" then
                 redis.call('EXPIRE', key2, ttl) -- 如果计数 > 0，刷新TTL
             end
         else
-            new_val2 = current_val2 -- Already 0 or less
+            new_val2 = current_val2 -- 已经是0或更小
         end
     else
-        new_val2 = 0 -- Key does not exist, effectively count is 0
+        new_val2 = 0 -- 键不存在，有效计数为0
     end
 end
 return {new_val1, new_val2} -- 返回两个键的最新计数值
