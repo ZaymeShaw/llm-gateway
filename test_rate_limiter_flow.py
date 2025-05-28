@@ -429,7 +429,7 @@ def test_s1_and_s3_competing_for_s2_capacity(client: TestClient):
 
 def test_config_hot_reload(client: TestClient):
     """Tests if changes to config.json are picked up."""
-    scenario_id = "S1"
+    scenario_id = "S4"
     original_s1_min = get_scenario_configs()[scenario_id]["min"]  # Should be 20 from DEFAULT_CONFIG
 
     # Make one successful request with original config

@@ -4,7 +4,7 @@
       "min": 20,
       "extra": 20,
       "overflow_to_scenario": "S2",
-      "raise_on_limit": false
+      "raise_on_limit": true
     },
     "S2": {
       "min": 20,

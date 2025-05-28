@@ -1,8 +1,8 @@
 # depends/config.py
 import json
 import os
-import time
 from typing import Dict, Any
+
 from get_logger import logger
 
 _config_data_store: Dict[str, Any] = {}
@@ -14,33 +14,6 @@ _default_config_file_path: str = "./config.json"
 # --- Default configuration (used if file is missing on first load or decode error) ---
 DEFAULT_CONFIG = {
     "SCENARIO_CONFIGS": {
-        "S1": {
-            "min": 20,
-            "extra": 20,
-            "overflow_to_scenario": "S2",
-            "raise_on_limit": False
-        },
-        "S2": {
-            "min": 20,
-            "extra": 0,
-            "raise_on_limit": True
-        },
-        "S3": {
-            "min": 5,
-            "extra": 10,
-            "overflow_to_scenario": "S2",
-            "raise_on_limit": True
-        },
-        "S4": {
-            "min": 0,
-            "extra": 0,
-            "raise_on_limit": True
-        },
-        "S5": {
-            "min": 10,
-            "extra": 0,
-            "raise_on_limit": False
-        }
     },
     "REDIS_URL": "redis://localhost:6379",
     "REDIS_KEY_CUSTOM_PREFIX": "llm_gateway_limit_",
