@@ -10,7 +10,7 @@ SCENARIO_CONFIGS: Dict[str, Dict[str, Any]] = {
         "extra": 20, # Additional slots S1 can *borrow* from its 'overflow_to_scenario' (S2) after its own 'min' is used.
                      # This 'extra' is NOT automatically added to S1's own capacity if it doesn't define an overflow target.
         "overflow_to_scenario": "S2",
-        "raise_on_limit": True # If True, raise HTTP 429 when rate limited. If False, proceed without acquiring lock.
+        "raise_on_limit": False # If True, raise HTTP 429 when rate limited. If False, proceed without acquiring lock.
     },
     "S2": {
         "min": 20,   # Guaranteed minimum concurrent slots for S2.

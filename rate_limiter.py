@@ -71,17 +71,20 @@ class RateLimiter:
         overflow_scenario_id_cfg = config.get("overflow_to_scenario")
         overflow_scenario_key_arg = ""
         overflow_target_min_val = 0
+        # 简化逻辑：被借用场景的extra不再考虑，统一设为0
         overflow_target_extra_val = 0
+        # 简化逻辑：被借用场景的extra永远不生效，统一设为false
         is_overflow_target_extra_effective_str = "false"
 
         if overflow_scenario_id_cfg and overflow_scenario_id_cfg in SCENARIO_CONFIGS:
             overflow_scenario_key_arg = f"{REDIS_KEY_CUSTOM_PREFIX}{overflow_scenario_id_cfg}"
             overflow_config = SCENARIO_CONFIGS[overflow_scenario_id_cfg]
             overflow_target_min_val = overflow_config["min"]
-            overflow_target_extra_val = overflow_config.get("extra", 0)
-            # is_overflow_target_extra_effective: true if the overflow target ITSELF can also overflow and has 'extra'
-            if overflow_config.get("overflow_to_scenario") and overflow_target_extra_val > 0:
-                is_overflow_target_extra_effective_str = "true"
+            # 注释掉原来的复杂逻辑
+            # overflow_target_extra_val = overflow_config.get("extra", 0)
+            # # is_overflow_target_extra_effective: true if the overflow target ITSELF can also overflow and has 'extra'
+            # if overflow_config.get("overflow_to_scenario") and overflow_target_extra_val > 0:
+            #     is_overflow_target_extra_effective_str = "true"
 
         keys_for_attempt = [scenario_key]
         if overflow_scenario_key_arg:
@@ -91,8 +94,8 @@ class RateLimiter:
             scenario_min_val,
             scenario_extra_to_borrow,
             overflow_target_min_val,
-            overflow_target_extra_val,
-            is_overflow_target_extra_effective_str,
+            overflow_target_extra_val,  # 现在总是0
+            is_overflow_target_extra_effective_str,  # 现在总是"false"
             DEFAULT_REDIS_KEY_TTL_SECONDS
         ]
         str_args_for_attempt = [str(arg) for arg in args_for_attempt]
@@ -121,13 +124,12 @@ class RateLimiter:
                     f"    Primary scenario '{original_scenario_id}' current concurrency: {current_primary_val_on_fail} (Config min: {scenario_min_val}, Config extra to borrow: {scenario_extra_to_borrow})")
                 if overflow_scenario_key_arg:
                     current_overflow_val_on_fail = int(await redis_conn.get(overflow_scenario_key_arg) or 0)
+                    # 简化日志：被借用场景的限制就是其min值
                     limit_of_overflow_target_for_borrowing_on_fail = overflow_target_min_val
-                    if is_overflow_target_extra_effective_str == "true":
-                        limit_of_overflow_target_for_borrowing_on_fail += overflow_target_extra_val
                     logger.info(f"    Attempted overflow to '{overflow_scenario_id_cfg}'.")
                     logger.info(f"      Its current concurrency: {current_overflow_val_on_fail}")
                     logger.info(
-                        f"      Its borrowable limit (based on its config and ARGV[5]): {limit_of_overflow_target_for_borrowing_on_fail}")
+                        f"      Its borrowable limit (min capacity): {limit_of_overflow_target_for_borrowing_on_fail}")
                     borrowed_by_primary_debug = max(0, current_primary_val_on_fail - scenario_min_val)
                     logger.info(
                         f"    Primary scenario '{original_scenario_id}' had utilized beyond its min (borrowed/attempted): {borrowed_by_primary_debug} (Max it can borrow: {scenario_extra_to_borrow})")

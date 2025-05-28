@@ -10,8 +10,8 @@ LUA_SCRIPT_ATTEMPT_INCREMENT: str = """
 -- ARGV[1]: scenario_min (KEYS[1]的最小值)
 -- ARGV[2]: scenario_extra_to_borrow (KEYS[1]的额外值，它可以借用多少)
 -- ARGV[3]: overflow_target_min (KEYS[2]的最小值，被借用的场景)
--- ARGV[4]: overflow_target_extra (KEYS[2]的额外值)
--- ARGV[5]: is_overflow_target_extra_effective (字符串 'true' 或 'false', 针对KEYS[2]的额外值是否生效)
+-- ARGV[4]: overflow_target_extra (KEYS[2]的额外值，现在总是0，不再使用)
+-- ARGV[5]: is_overflow_target_extra_effective (字符串 'true' 或 'false', 现在总是'false'，不再使用)
 -- ARGV[6]: ttl_seconds (键的生存时间)
 
 local scenario_key = KEYS[1]
@@ -47,16 +47,12 @@ end
 -- 获取溢出目标场景的当前值
 local current_overflow_val = tonumber(redis.call('GET', overflow_key_arg) or 0)
 local overflow_target_min = tonumber(ARGV[3])
-local overflow_target_extra = tonumber(ARGV[4])
-local is_overflow_target_extra_eff = (ARGV[5] == 'true') -- 溢出目标的额外值是否对本次借用有效
 
--- 计算溢出目标场景的实际可用上限 (用于判断是否能被借用)
+-- 简化逻辑：被借用场景的可用上限就是其min值
+-- 不再考虑overflow_target_extra和is_overflow_target_extra_effective参数
 local overflow_target_limit = overflow_target_min
-if is_overflow_target_extra_eff then
-  overflow_target_limit = overflow_target_min + overflow_target_extra
-end
 
--- 如果溢出目标场景的当前值小于其（为本次借用规则计算出的）上限
+-- 如果溢出目标场景的当前值小于其min限制
 if current_overflow_val < overflow_target_limit then
   redis.call('INCR', scenario_key) -- 增加主场景计数
   if ttl > 0 then redis.call('EXPIRE', scenario_key, ttl) end

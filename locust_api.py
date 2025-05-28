@@ -7,7 +7,7 @@ class ApiUser(HttpUser):
         # Example: Send request for S1 by default, or parameterize this for more complex tests
         headers = {"X-Scenario": "S1"}
         # Example JSON body, ensure 'name' field matches what downstream might expect or what you modify
-        json_body = {"prompt": "This is a test for S1", "scenario_id": "S1", "stream": True}
+        json_body = {"prompt": "This is a test for S1", "scenario_id": "S1", "stream": False}
         self.client.post("/gateway/infer", json=json_body, headers=headers)
 
     # @task(2) # Make S3 requests more frequent for testing overflow
