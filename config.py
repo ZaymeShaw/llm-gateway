@@ -14,7 +14,7 @@ SCENARIO_CONFIGS: Dict[str, Dict[str, Any]] = {
     },
     "S2": {
         "min": 20,   # Guaranteed minimum concurrent slots for S2.
-        "extra": 20, # When another scenario (e.g., S1) overflows TO S2:
+        "extra": 0, # When another scenario (e.g., S1) overflows TO S2:
                      # S2 acts as the 'overflow_target'. Its 'min' (20) is available for borrowing.
                      # Its 'extra' (20) here would only become available for borrowing if S2 itself
                      # had an 'overflow_to_scenario' defined and a positive 'extra' (making ARGV[5] 'true' in Lua).
@@ -32,13 +32,13 @@ SCENARIO_CONFIGS: Dict[str, Dict[str, Any]] = {
     },
     "S4": {
         "min": 0,    # S4 has min 0.
-        "extra": 10, # This 'extra' is unused for S4's own requests as it has no 'overflow_to_scenario'.
+        "extra": 0, # This 'extra' is unused for S4's own requests as it has no 'overflow_to_scenario'.
                      # Effectively, S4 cannot acquire any slots for its own requests.
         "raise_on_limit": True
     },
     "S5": {
         "min": 10,
-        "extra": 10, # Unused for S5's own requests as no 'overflow_to_scenario'. Max capacity for S5's requests is 'min' (10).
+        "extra": 0, # Unused for S5's own requests as no 'overflow_to_scenario'. Max capacity for S5's requests is 'min' (10).
         "raise_on_limit": False # Example: S5 will not raise 429; will proceed without lock if limit is hit.
     }
 }
