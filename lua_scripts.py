@@ -82,27 +82,43 @@ if #KEYS > 1 then
 end
 local ttl = tonumber(ARGV[1])
 
-local val1 = tonumber(redis.call('GET', key1) or 0)
-if val1 > 0 then
-    local new_val1 = redis.call('DECR', key1)
-    if new_val1 == 0 then
-        redis.call('DEL', key1) -- 如果计数为0，则删除键
-    elseif ttl > 0 then
-        redis.call('EXPIRE', key1, ttl) -- 如果计数 > 0，刷新TTL
+local new_val1 = -1 -- Default if key1 is not processed or does not exist for DECR
+local val1_exists = redis.call('EXISTS', key1)
+if val1_exists == 1 then
+    local current_val1 = tonumber(redis.call('GET', key1) or 0)
+    if current_val1 > 0 then
+        new_val1 = redis.call('DECR', key1)
+        if new_val1 == 0 then
+            redis.call('DEL', key1) -- 如果计数为0，则删除键
+        elseif ttl > 0 then
+            redis.call('EXPIRE', key1, ttl) -- 如果计数 > 0，刷新TTL
+        end
+    else
+        new_val1 = current_val1 -- Already 0 or less (though should not be less)
     end
+else
+    new_val1 = 0 -- Key does not exist, effectively count is 0
 end
 
+local new_val2 = -1 -- Default if key2 is not processed or does not exist for DECR
 if key2 ~= "" then
-    local val2 = tonumber(redis.call('GET', key2) or 0)
-    if val2 > 0 then
-        local new_val2 = redis.call('DECR', key2)
-        if new_val2 == 0 then
-            redis.call('DEL', key2) -- 如果计数为0，则删除键
-        elseif ttl > 0 then
-            redis.call('EXPIRE', key2, ttl) -- 如果计数 > 0，刷新TTL
+    local val2_exists = redis.call('EXISTS', key2)
+    if val2_exists == 1 then
+        local current_val2 = tonumber(redis.call('GET', key2) or 0)
+        if current_val2 > 0 then
+            new_val2 = redis.call('DECR', key2)
+            if new_val2 == 0 then
+                redis.call('DEL', key2) -- 如果计数为0，则删除键
+            elseif ttl > 0 then
+                redis.call('EXPIRE', key2, ttl) -- 如果计数 > 0，刷新TTL
+            end
+        else
+            new_val2 = current_val2 -- Already 0 or less
         end
+    else
+        new_val2 = 0 -- Key does not exist, effectively count is 0
     end
 end
-return 1 -- 返回1表示操作完成
+return {new_val1, new_val2} -- 返回两个键的最新计数值
 """
 """释放并发计数的Lua脚本"""

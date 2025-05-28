@@ -3,7 +3,7 @@ import redis.asyncio as aioredis
 from redis import exceptions as redis_exceptions
 from typing import Optional, Tuple
 
-from __init__ import logger
+from get_logger import logger
 from lua_scripts import LUA_SCRIPT_ATTEMPT_INCREMENT, LUA_SCRIPT_RELEASE_CONCURRENCY
 from config import REDIS_URL
 
