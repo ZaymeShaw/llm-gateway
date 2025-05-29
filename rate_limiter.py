@@ -8,7 +8,7 @@ from redis import exceptions as redis_exceptions
 from get_logger import logger
 # 更新的导入：使用访问器函数
 from config import get_scenario_configs, get_redis_key_custom_prefix, \
-    get_default_redis_key_ttl_seconds
+    get_default_redis_key_ttl_seconds, load_config_if_changed
 from redis_setup import get_redis_conn, load_lua_scripts_to_redis, get_loaded_script_shas
 
 
@@ -53,10 +53,16 @@ class RateLimiter:
         """
         尝试为给定的场景 ID 获取一个并发槽。
         """
+        # 使用访问器函数获取配置
+        # load_config_if_changed()
+        scenario_configs = get_scenario_configs()
+        print(scenario_configs)
+        if not scenario_configs[original_scenario_id].get("enable_rate_limit"):
+            return {}
+
         current_script_sha_attempt, _, redis_conn = await self._get_script_shas_and_redis_conn()
 
-        # 使用访问器函数获取配置
-        scenario_configs = get_scenario_configs()
+
         redis_prefix = get_redis_key_custom_prefix()
         default_ttl = get_default_redis_key_ttl_seconds()
 

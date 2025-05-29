@@ -4,28 +4,33 @@
       "min": 20,
       "extra": 20,
       "overflow_to_scenario": "S2",
-      "raise_on_limit": true
+      "raise_on_limit": true,
+      "enable_rate_limit": true
     },
     "S2": {
       "min": 20,
       "extra": 0,
-      "raise_on_limit": true
+      "raise_on_limit": true,
+       "enable_rate_limit": false
     },
     "S3": {
       "min": 5,
       "extra": 10,
       "overflow_to_scenario": "S2",
-      "raise_on_limit": true
+      "raise_on_limit": true,
+       "enable_rate_limit": false
     },
     "S4": {
       "min": 0,
       "extra": 0,
-      "raise_on_limit": true
+      "raise_on_limit": true,
+       "enable_rate_limit": false
     },
     "S5": {
       "min": 10,
       "extra": 0,
-      "raise_on_limit": false
+      "raise_on_limit": false,
+       "enable_rate_limit": false
     }
   },
   "REDIS_URL": "redis://localhost:6379",

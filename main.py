@@ -2,19 +2,19 @@
 import asyncio
 import json
 import traceback
-
-from fastapi import FastAPI, Depends as FastAPIDepends, Request, status, HTTPException, BackgroundTasks
-from redis import exceptions as redis_exceptions
-from typing import AsyncGenerator
 from contextlib import asynccontextmanager
+from typing import AsyncGenerator
+
+from fastapi import FastAPI, Request, status, HTTPException, BackgroundTasks
+from redis import exceptions as redis_exceptions
 from sse_starlette import EventSourceResponse
 
-from get_logger import logger
 # 更新的导入：使用访问器函数
 from config import get_scenario_configs, get_redis_key_custom_prefix
-from redis_setup import init_redis_pool, get_redis_conn, load_lua_scripts_to_redis, shutdown_redis_pool
+from get_logger import logger
 from models import InferRequest
 from rate_limiter import RateLimiter
+from redis_setup import init_redis_pool, get_redis_conn, load_lua_scripts_to_redis, shutdown_redis_pool
 
 
 # --- FastAPI应用生命周期上下文管理器 ---
@@ -84,12 +84,10 @@ async def process_item_manual_control(request: Request, body_data: InferRequest,
     acquired_info = None
     try:
         # acquire_concurrency 方法内部将使用新的配置访问器
-        acquired_info = await limiter.acquire_concurrency(body_data.scenario_id)
-
-        if acquired_info is None: # 理论上不应发生，因为 acquire_concurrency 要么返回字典，要么抛出异常
-            logger.error(f"推断接口：场景 '{body_data.scenario_id}' 的 acquire_concurrency 返回了 None，这是不期望的。")
-            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"获取场景 '{body_data.scenario_id}' 并发时发生内部错误。")
-
+        try:
+            acquired_info = await limiter.acquire_concurrency(body_data.scenario_id)
+        except Exception as e:
+            acquired_info = {}
 
         if acquired_info.get("keys_to_release"):
             background_tasks.add_task(release_background_task, limiter, acquired_info, body_data.scenario_id)
@@ -97,8 +95,8 @@ async def process_item_manual_control(request: Request, body_data: InferRequest,
             logger.info(
                 f"推断接口：场景 '{body_data.scenario_id}' 没有获取到键 (状态: {acquired_info.get('status')})。未添加释放任务。")
 
-        effective_scenario_id = acquired_info["effective_scenario_id"]
-        original_scenario_id = acquired_info["original_scenario_id"]
+        effective_scenario_id = acquired_info.get("effective_scenario_id")
+        original_scenario_id = acquired_info.get("original_scenario_id")
         acquisition_status = acquired_info.get("status", "unknown")
 
         logger.info(
@@ -115,7 +113,7 @@ async def process_item_manual_control(request: Request, body_data: InferRequest,
             async def gen():
                 try:
                     for i in range(10):
-                        await asyncio.sleep(0.1)
+                        await asyncio.sleep(0.5)
                         chunk_data = response_payload_base.copy()
                         chunk_data[
                             "message"] = f"有效场景 {effective_scenario_id} (原始场景: {original_scenario_id}) 处理成功。数据块 {i + 1}"
@@ -125,7 +123,7 @@ async def process_item_manual_control(request: Request, body_data: InferRequest,
 
             return EventSourceResponse(gen(), media_type="text/event-stream")
         else:
-            await asyncio.sleep(1) # 模拟处理延迟
+            await asyncio.sleep(5)  # 模拟处理延迟
             final_data = response_payload_base.copy()
             final_data[
                 "message"] = f"有效场景 {effective_scenario_id} (原始场景: {original_scenario_id}) 处理成功。"
