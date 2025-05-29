@@ -9,104 +9,203 @@ from fastapi import FastAPI, Request, status, HTTPException, BackgroundTasks
 from redis import exceptions as redis_exceptions
 from sse_starlette import EventSourceResponse
 
-# 更新的导入：使用访问器函数
 from config import get_scenario_configs, get_redis_key_custom_prefix
 from get_logger import logger
 from models import InferRequest
 from rate_limiter import RateLimiter
-from redis_setup import init_redis_pool, get_redis_conn, load_lua_scripts_to_redis, shutdown_redis_pool
+from redis_setup import (
+    init_redis_cluster, get_redis_conn, load_lua_scripts_to_redis,
+    shutdown_redis_connection, redis_health_check_task, redis_connection_healthy
+)
 
 
 # --- FastAPI应用生命周期上下文管理器 ---
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("应用启动：正在初始化资源...")
+
+    # 启动健康检查任务
+    health_check_task = asyncio.create_task(redis_health_check_task())
+
     try:
-        await init_redis_pool()  # 初始化连接池
+        await init_redis_cluster()  # 初始化Redis连接
 
-        # 连接池初始化后获取用于启动任务的连接
-        redis_conn_for_startup = await get_redis_conn()
-        logger.info("应用启动：正在重置所有场景的并发计数器...")
-        # 使用访问器函数获取配置
-        scenario_configs = get_scenario_configs()
-        redis_prefix = get_redis_key_custom_prefix()
-        keys_to_reset = [f"{redis_prefix}{scenario_id}" for scenario_id in scenario_configs.keys()]
+        # 尝试加载Lua脚本
+        async with get_redis_conn() as redis_conn:
+            await load_lua_scripts_to_redis(redis_conn)
 
-        if keys_to_reset:
-            try:
-                deleted_count = await redis_conn_for_startup.delete(*keys_to_reset)
-                logger.info(
-                    f"已成功删除 {deleted_count} 个并发计数键 (场景: {list(scenario_configs.keys())})。")
-            except redis_exceptions.RedisError as e_delete:
-                logger.warning(
-                    f"警告：删除Redis并发计数键时出错：{e_delete}")
-        else:
-            logger.info("没有配置场景，无需重置并发计数键。")
+            # 重置并发计数器
+            logger.info("应用启动：正在重置所有场景的并发计数器...")
+            scenario_configs = get_scenario_configs()
+            redis_prefix = get_redis_key_custom_prefix()
+            keys_to_reset = [f"{redis_prefix}{scenario_id}" for scenario_id in scenario_configs.keys()]
 
-        await load_lua_scripts_to_redis(redis_conn_for_startup)
+            if keys_to_reset:
+                try:
+                    deleted_count = await redis_conn.delete(*keys_to_reset)
+                    logger.info(f"已成功删除 {deleted_count} 个并发计数键")
+                except Exception as e:
+                    logger.warning(f"删除Redis并发计数键时出错: {e}")
+                    logger.warning("将在降级模式下运行")
+
     except redis_exceptions.ConnectionError as e:
-        logger.critical(f"严重：启动时无法连接到Redis：{e}")
-        raise
+        logger.warning(f"启动时无法连接到Redis: {e}")
+        logger.warning("应用将在降级模式下启动")
     except Exception as e:
-        logger.critical(
-            f"严重：启动时加载Lua脚本或重置计数器出错：{e}")
+        logger.error(f"启动时出错: {e}")
         logger.error(traceback.format_exc())
-        raise
+        # 不要因为Redis问题阻止应用启动
+
     yield
 
     logger.info("应用关闭：正在清理资源...")
-    await shutdown_redis_pool()
-    logger.info("Redis连接池已通过 lifespan 清理。")
+
+    # 取消健康检查任务
+    health_check_task.cancel()
+    try:
+        await health_check_task
+    except asyncio.CancelledError:
+        pass
+
+    await shutdown_redis_connection()
+    logger.info("应用关闭完成")
 
 
 # --- FastAPI应用设置 ---
-app = FastAPI(title="速率限制服务", lifespan=lifespan)
+app = FastAPI(
+    title="速率限制服务",
+    lifespan=lifespan,
+    docs_url="/docs",
+    redoc_url="/redoc"
+)
 
-limiter = RateLimiter()  # 创建 RateLimiter 实例
+limiter = RateLimiter()
 
 
-async def release_background_task(limiter_instance: RateLimiter, acquired_info: dict, scenario_id_for_log: str):
-    """用于后台任务调用 release_concurrency 的辅助函数。"""
+async def release_background_task(
+        limiter_instance: RateLimiter,
+        acquired_info: dict,
+        scenario_id_for_log: str
+):
+    """后台释放并发槽的任务"""
     if acquired_info and acquired_info.get("keys_to_release"):
-        await limiter_instance.release_concurrency(acquired_info["keys_to_release"])
-        logger.info(
-            f"后台任务：已为键 {acquired_info['keys_to_release']} (原始场景: '{scenario_id_for_log}') 发起释放操作。")
-    elif acquired_info is None:
-        logger.info(
-            f"后台任务：没有包含 keys_to_release 的获取信息，因此没有为原始场景 '{scenario_id_for_log}' 释放的键。这可能是由于 raise_on_limit=False。")
-    elif not acquired_info.get("keys_to_release"):
-        logger.info(
-            f"后台任务：获取信息存在但没有 keys_to_release (例如 limit_reached_not_raised)，没有为原始场景 '{scenario_id_for_log}' 释放的键。")
+        try:
+            await limiter_instance.release_concurrency(acquired_info["keys_to_release"])
+            logger.info(
+                f"后台任务：已释放键 {acquired_info['keys_to_release']} "
+                f"(场景: '{scenario_id_for_log}')"
+            )
+        except Exception as e:
+            logger.error(f"后台释放任务失败: {e}")
+    else:
+        logger.debug(f"后台任务：场景 '{scenario_id_for_log}' 没有需要释放的键")
+
+
+@app.get("/health")
+async def health_check():
+    """健康检查端点"""
+    is_healthy = redis_connection_healthy
+
+    health_status = {
+        "status": "healthy" if is_healthy else "degraded",
+        "redis_connected": redis_connection_healthy,
+        "service": "operational"
+    }
+
+    if not is_healthy:
+        health_status["message"] = "Redis连接不可用，运行在降级模式"
+
+    return health_status
+
+
+@app.get("/metrics")
+async def get_metrics():
+    """获取当前的并发度量"""
+    try:
+        scenario_configs = get_scenario_configs()
+        redis_prefix = get_redis_key_custom_prefix()
+        metrics = {}
+
+        async with get_redis_conn() as redis_conn:
+            for scenario_id, config in scenario_configs.items():
+                key = f"{redis_prefix}{scenario_id}"
+                try:
+                    current_count = int(await redis_conn.get(key) or 0)
+                    metrics[scenario_id] = {
+                        "current": current_count,
+                        "min": config["min"],
+                        "max": config["min"] + config.get("extra", 0),
+                        "available": max(0, config["min"] - current_count)
+                    }
+                except Exception as e:
+                    logger.error(f"获取场景 {scenario_id} 的度量失败: {e}")
+                    metrics[scenario_id] = {"error": str(e)}
+
+        return {
+            "redis_healthy": redis_connection_healthy,
+            "scenarios": metrics
+        }
+    except Exception as e:
+        logger.error(f"获取度量失败: {e}")
+        return {"error": "获取度量失败", "redis_healthy": redis_connection_healthy}
 
 
 @app.post("/gateway/infer")
-async def process_item_manual_control(request: Request, body_data: InferRequest, background_tasks: BackgroundTasks):
+async def process_item_manual_control(
+        request: Request,
+        body_data: InferRequest,
+        background_tasks: BackgroundTasks
+):
+    """主要的推理端点"""
     acquired_info = None
     try:
-        # acquire_concurrency 方法内部将使用新的配置访问器
+        # 尝试获取并发槽
         try:
             acquired_info = await limiter.acquire_concurrency(body_data.scenario_id)
+        except HTTPException:
+            raise
         except Exception as e:
-            acquired_info = {}
+            logger.error(f"获取并发时发生意外错误: {e}")
+            # 如果是其他错误，根据配置决定是否继续
+            scenario_configs = get_scenario_configs()
+            if body_data.scenario_id in scenario_configs:
+                raise_on_limit = scenario_configs[body_data.scenario_id].get("raise_on_limit", True)
+                if raise_on_limit:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="速率限制服务暂时不可用"
+                    )
+            acquired_info = {
+                "status": "error_bypassed",
+                "original_scenario_id": body_data.scenario_id,
+                "effective_scenario_id": body_data.scenario_id,
+                "keys_to_release": []
+            }
 
+        # 添加后台释放任务
         if acquired_info.get("keys_to_release"):
-            background_tasks.add_task(release_background_task, limiter, acquired_info, body_data.scenario_id)
-        else:
-            logger.info(
-                f"推断接口：场景 '{body_data.scenario_id}' 没有获取到键 (状态: {acquired_info.get('status')})。未添加释放任务。")
+            background_tasks.add_task(
+                release_background_task,
+                limiter,
+                acquired_info,
+                body_data.scenario_id
+            )
 
         effective_scenario_id = acquired_info.get("effective_scenario_id")
         original_scenario_id = acquired_info.get("original_scenario_id")
         acquisition_status = acquired_info.get("status", "unknown")
 
         logger.info(
-            f"推断接口：正在处理 original_scenario_id='{original_scenario_id}', effective_scenario_id='{effective_scenario_id}', status='{acquisition_status}'")
+            f"推断接口：正在处理 original_scenario_id='{original_scenario_id}', "
+            f"effective_scenario_id='{effective_scenario_id}', status='{acquisition_status}'"
+        )
 
         response_payload_base = {
             "original_scenario_id": original_scenario_id,
             "effective_scenario_id": effective_scenario_id,
             "user_prompt": body_data.user_prompt,
-            "acquisition_status": acquisition_status
+            "acquisition_status": acquisition_status,
+            "redis_healthy": redis_connection_healthy
         }
 
         if body_data.stream:
@@ -115,30 +214,40 @@ async def process_item_manual_control(request: Request, body_data: InferRequest,
                     for i in range(10):
                         await asyncio.sleep(0.5)
                         chunk_data = response_payload_base.copy()
-                        chunk_data[
-                            "message"] = f"有效场景 {effective_scenario_id} (原始场景: {original_scenario_id}) 处理成功。数据块 {i + 1}"
+                        chunk_data["message"] = (
+                            f"有效场景 {effective_scenario_id} "
+                            f"(原始场景: {original_scenario_id}) 处理成功。数据块 {i + 1}"
+                        )
                         yield json.dumps(chunk_data, ensure_ascii=False)
                 finally:
-                    logger.debug(f"推断接口流式响应结束：original_scenario_id='{original_scenario_id}'")
+                    logger.debug(
+                        f"推断接口流式响应结束：original_scenario_id='{original_scenario_id}'"
+                    )
 
             return EventSourceResponse(gen(), media_type="text/event-stream")
         else:
             await asyncio.sleep(5)  # 模拟处理延迟
             final_data = response_payload_base.copy()
-            final_data[
-                "message"] = f"有效场景 {effective_scenario_id} (原始场景: {original_scenario_id}) 处理成功。"
+            final_data["message"] = (
+                f"有效场景 {effective_scenario_id} "
+                f"(原始场景: {original_scenario_id}) 处理成功。"
+            )
             return final_data
 
     except HTTPException:
-        # HTTPException 通常由 acquire_concurrency 内部或此处理器早期抛出
-        # 日志记录应在抛出点或 acquire_concurrency 中处理
         logger.warning(
-            f"推断接口：场景 '{body_data.scenario_id}' 发生 HTTPException。详细信息请查看先前日志或客户端响应。")
+            f"推断接口：场景 '{body_data.scenario_id}' 发生 HTTPException"
+        )
         raise
     except Exception as e:
-        logger.error(f"推断接口：场景 '{body_data.scenario_id}' 处理出错: {e}", exc_info=True)
-        # traceback.format_exc() 会被 exc_info=True 自动包含
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="内部处理错误。")
+        logger.error(
+            f"推断接口：场景 '{body_data.scenario_id}' 处理出错: {e}",
+            exc_info=True
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="内部处理错误"
+        )
 
 
 if __name__ == "__main__":
@@ -147,6 +256,11 @@ if __name__ == "__main__":
 
     if sys.platform == "win32" and sys.version_info >= (3, 8):
         asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
-    # config.py 中的配置文件路径 ("config.json") 应该是正确的。
-    uvicorn.run("main:app", host="0.0.0.0", port=8000,
-                reload=False)  # 如果需要代码热重载，请使用 uvicorn 的 reload，而不是针对 config.json
+
+    uvicorn.run(
+        "main:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=False,
+        log_level="info"
+    )

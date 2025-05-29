@@ -11,29 +11,39 @@
       "min": 20,
       "extra": 0,
       "raise_on_limit": true,
-       "enable_rate_limit": false
+      "enable_rate_limit": false
     },
     "S3": {
       "min": 5,
       "extra": 10,
       "overflow_to_scenario": "S2",
       "raise_on_limit": true,
-       "enable_rate_limit": false
+      "enable_rate_limit": false
     },
     "S4": {
       "min": 0,
       "extra": 0,
       "raise_on_limit": true,
-       "enable_rate_limit": false
+      "enable_rate_limit": false
     },
     "S5": {
       "min": 10,
       "extra": 0,
       "raise_on_limit": false,
-       "enable_rate_limit": false
+      "enable_rate_limit": false
     }
   },
   "REDIS_URL": "redis://localhost:6379",
+  "REDIS_CLUSTER_ENABLED": false,
+  "REDIS_CLUSTER_NODES": [
+    "localhost:7000",
+    "localhost:7001",
+    "localhost:7002"
+  ],
   "REDIS_KEY_CUSTOM_PREFIX": "llm_gateway_limit_",
-  "DEFAULT_REDIS_KEY_TTL_SECONDS": 360
+  "DEFAULT_REDIS_KEY_TTL_SECONDS": 360,
+  "REDIS_CONNECTION_TIMEOUT": 5,
+  "REDIS_SOCKET_TIMEOUT": 5,
+  "REDIS_MAX_CONNECTIONS": 20,
+  "ENABLE_DEGRADED_MODE": true
 }
