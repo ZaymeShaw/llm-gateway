@@ -1,4 +1,4 @@
-# depends/redis_setup.py
+# redis_setup.py 的修复版本
 import redis.asyncio as aioredis
 from redis.asyncio.cluster import RedisCluster
 from redis import exceptions as redis_exceptions
@@ -19,6 +19,9 @@ redis_client: Optional[Union[aioredis.Redis, RedisCluster]] = None
 
 redis_connection_healthy: bool = False
 """Redis连接健康状态标志"""
+
+_last_health_check_time: float = 0.0
+"""上次健康检查的时间戳"""
 
 SCRIPT_SHA_ATTEMPT: Optional[str] = None
 """尝试获取名额Lua脚本的SHA校验和"""
@@ -147,6 +150,40 @@ class RedisDegradedMode:
 degraded_redis = RedisDegradedMode()
 
 
+async def _test_redis_connection(client) -> bool:
+    """测试Redis连接是否可用"""
+    try:
+        await client.ping()
+        return True
+    except Exception as e:
+        logger.debug(f"Redis连接测试失败: {e}")
+        return False
+
+
+async def _update_connection_health_status():
+    """更新Redis连接健康状态"""
+    global redis_connection_healthy, _last_health_check_time
+    import time
+
+    current_time = time.time()
+
+    # 如果距离上次检查不到5秒，跳过检查以避免频繁测试
+    if current_time - _last_health_check_time < 5.0 and redis_connection_healthy:
+        return redis_connection_healthy
+
+    if redis_client:
+        is_healthy = await _test_redis_connection(redis_client)
+        if is_healthy != redis_connection_healthy:
+            status_change = "恢复" if is_healthy else "断开"
+            logger.info(f"Redis连接状态变更: {status_change}")
+        redis_connection_healthy = is_healthy
+    else:
+        redis_connection_healthy = False
+
+    _last_health_check_time = current_time
+    return redis_connection_healthy
+
+
 async def init_redis_cluster():
     """初始化Redis集群连接"""
     global redis_client, redis_connection_healthy
@@ -192,10 +229,14 @@ async def init_redis_cluster():
                 retry_on_error=[redis_exceptions.ConnectionError, redis_exceptions.TimeoutError]
             )
 
-        # 测试连接
-        await redis_client.ping()
-        redis_connection_healthy = True
-        logger.info("Redis连接初始化成功")
+        # 测试连接并更新状态
+        redis_connection_healthy = await _test_redis_connection(redis_client)
+
+        if redis_connection_healthy:
+            logger.info("Redis连接初始化成功")
+        else:
+            logger.error("Redis连接初始化后测试失败")
+            raise Exception("Redis连接测试失败")
 
     except Exception as e:
         logger.error(f"Redis连接初始化失败: {e}")
@@ -234,26 +275,33 @@ async def get_redis_conn():
     """
     global redis_client, redis_connection_healthy
 
-    # 尝试获取或重新初始化连接
+    # 实时检测连接健康状态
+    if redis_client:
+        await _update_connection_health_status()
+
+    # 如果没有连接或连接不健康，尝试重新初始化
     if not redis_client or not redis_connection_healthy:
+        logger.debug("尝试重新初始化Redis连接")
         await init_redis_cluster()
 
-    # 如果仍然没有连接，使用降级模式
+    # 如果仍然没有连接或连接不健康，使用降级模式
     if not redis_client or not redis_connection_healthy:
-        logger.warning("使用降级模式处理请求")
-        yield degraded_redis
-        return
+        from config import is_degraded_mode_enabled
+        if is_degraded_mode_enabled():
+            logger.debug("使用降级模式处理请求")
+            yield degraded_redis
+            return
+        else:
+            raise redis_exceptions.ConnectionError("Redis连接不可用且降级模式已禁用")
 
-    # 测试连接健康性
+    # 返回正常的Redis连接
     try:
-        await redis_client.ping()
-        redis_connection_healthy = True
         yield redis_client
     except Exception as e:
-        logger.error(f"Redis连接失败: {e}")
+        logger.error(f"Redis操作失败: {e}")
+        # 更新健康状态
         redis_connection_healthy = False
-        logger.warning("切换到降级模式")
-        yield degraded_redis
+        raise
 
 
 async def load_lua_scripts_to_redis(redis_conn) -> Tuple[Optional[str], Optional[str]]:
@@ -305,18 +353,25 @@ async def redis_health_check_task():
     global redis_connection_healthy
 
     while True:
-        if redis_client:
-            try:
-                await redis_client.ping()
-                if not redis_connection_healthy:
-                    logger.info("Redis连接已恢复")
-                    redis_connection_healthy = True
-            except Exception:
+        try:
+            if redis_client:
+                is_healthy = await _test_redis_connection(redis_client)
+                if is_healthy != redis_connection_healthy:
+                    status_change = "恢复" if is_healthy else "断开"
+                    logger.info(f"定期健康检查: Redis连接{status_change}")
+                    redis_connection_healthy = is_healthy
+            else:
                 if redis_connection_healthy:
-                    logger.warning("Redis连接已断开")
+                    logger.warning("定期健康检查: Redis客户端未初始化")
                     redis_connection_healthy = False
 
-        await asyncio.sleep(30)  # 每30秒检查一次
+            await asyncio.sleep(30)  # 每30秒检查一次
+        except asyncio.CancelledError:
+            logger.info("Redis健康检查任务已取消")
+            break
+        except Exception as e:
+            logger.error(f"Redis健康检查任务异常: {e}")
+            await asyncio.sleep(30)
 
 
 # 兼容性别名

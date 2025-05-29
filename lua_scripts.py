@@ -7,11 +7,9 @@ LUA_SCRIPT_ATTEMPT_INCREMENT: str = """
 -- KEYS[2]: overflow_scenario_key (例如: llm_gateway_limit_S2, 如果KEYS[1]没有溢出则为"")
 
 -- ARGV[1]: scenario_min (KEYS[1]的最小值)
--- ARGV[2]: scenario_extra_to_borrow (KEYS[1]的额外值，它可以借用多少)
--- ARGV[3]: overflow_target_min (KEYS[2]的最小值，被借用的场景)
--- ARGV[4]: overflow_target_extra (KEYS[2]的额外值，现在总是0，不再使用)
--- ARGV[5]: is_overflow_target_extra_effective (字符串 'true' 或 'false', 现在总是'false'，不再使用)
--- ARGV[6]: ttl_seconds (键的生存时间)
+-- ARGV[2]: scenario_extra_to_borrow (KEYS[1]的额外值，它可以从KEYS[2]借用多少)
+-- ARGV[3]: overflow_target_min (KEYS[2]的最小值，即KEYS[2]的容量上限，用于判断是否能被借用)
+-- ARGV[4]: ttl_seconds (键的生存时间)
 
 local scenario_key = KEYS[1]
 local overflow_key_arg = ""
@@ -22,45 +20,42 @@ end
 local current_scenario_val = tonumber(redis.call('GET', scenario_key) or 0)
 local scenario_min = tonumber(ARGV[1])
 local scenario_extra_to_borrow = tonumber(ARGV[2])
-local ttl = tonumber(ARGV[6])
+local ttl = tonumber(ARGV[4]) -- 注意 ARGV 索引变化
 
--- 如果当前场景值小于其最小值，则直接增加并返回成功 (代码1)
+-- 1. 尝试使用主场景自身的min配额
 if current_scenario_val < scenario_min then
   redis.call('INCR', scenario_key)
   if ttl > 0 then redis.call('EXPIRE', scenario_key, ttl) end
-  return {1, scenario_key, ""} -- 1表示成功，scenario_key表示主场景键，空字符串表示没有使用溢出键
+  return {1, scenario_key, ""} -- 1表示成功，使用主场景配额
 end
 
--- 如果没有溢出目标，或者当前场景不能借用额外资源，则无法分配，返回失败 (代码0)
+-- 2. 如果无法使用主场景min配额，则尝试借用（如果配置了溢出且extra > 0）
+--    检查是否配置了溢出目标，以及主场景是否允许借用 (extra > 0)
 if overflow_key_arg == "" or scenario_extra_to_borrow == 0 then
-  return {0, "", ""} -- 0表示失败
+  return {0, "", ""} -- 0表示失败 (无法分配，未配置溢出或extra为0)
 end
 
--- 计算当前场景已经借用的数量
+-- 检查主场景已借用的数量是否已达到其extra上限
+-- current_scenario_val 此时必然 >= scenario_min
 local borrowed_by_scenario = current_scenario_val - scenario_min
--- 如果已借用的数量大于等于其能借用的最大额外数量，则无法分配，返回失败 (代码0)
 if borrowed_by_scenario >= scenario_extra_to_borrow then
-  return {0, "", ""}
+  return {0, "", ""} -- 0表示失败 (主场景已借满其extra配额)
 end
 
--- 获取溢出目标场景的当前值
+-- 3. 检查溢出目标场景是否有容量可供借用
 local current_overflow_val = tonumber(redis.call('GET', overflow_key_arg) or 0)
-local overflow_target_min = tonumber(ARGV[3])
+local overflow_target_min = tonumber(ARGV[3]) -- 这是溢出目标场景的容量上限
 
--- 简化逻辑：被借用场景的可用上限就是其min值
--- 不再考虑overflow_target_extra和is_overflow_target_extra_effective参数
-local overflow_target_limit = overflow_target_min
-
--- 如果溢出目标场景的当前值小于其min限制
-if current_overflow_val < overflow_target_limit then
-  redis.call('INCR', scenario_key) -- 增加主场景计数
+if current_overflow_val < overflow_target_min then
+  -- 溢出目标场景有容量，可以借用
+  redis.call('INCR', scenario_key)       -- 增加主场景计数 (因为它成功获取了配额)
   if ttl > 0 then redis.call('EXPIRE', scenario_key, ttl) end
-  redis.call('INCR', overflow_key_arg) -- 增加溢出场景计数 (因为它被借用了)
+  redis.call('INCR', overflow_key_arg)   -- 增加溢出场景计数 (因为它被借用了)
   if ttl > 0 then redis.call('EXPIRE', overflow_key_arg, ttl) end
-  return {2, scenario_key, overflow_key_arg} -- 2表示通过溢出成功，scenario_key是主场景键，overflow_key_arg是溢出场景键
+  return {2, scenario_key, overflow_key_arg} -- 2表示通过溢出成功
 else
-  -- 溢出目标场景也满了，返回失败 (代码0)
-  return {0, "", ""}
+  -- 溢出目标场景也满了 (或者达到了它的min限制)，无法借用
+  return {0, "", ""} -- 0表示失败
 end
 """
 """尝试增加并发计数的Lua脚本"""

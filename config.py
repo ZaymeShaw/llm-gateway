@@ -1,7 +1,7 @@
 # depends/config.py
 import json
 import os
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 from get_logger import logger
 
@@ -13,16 +13,22 @@ _default_config_file_path: str = "./config.json"
 DEFAULT_CONFIG = {
     "SCENARIO_CONFIGS": {},
     "REDIS_URL": "redis://localhost:6379",
-    "REDIS_CLUSTER_NODES": [],  # 新增：Redis集群节点列表
-    "REDIS_CLUSTER_ENABLED": False,  # 新增：是否启用集群模式
+    "REDIS_CLUSTER_NODES": [],
+    "REDIS_CLUSTER_ENABLED": False,
     "REDIS_KEY_CUSTOM_PREFIX": "llm_gateway_limit_",
     "DEFAULT_REDIS_KEY_TTL_SECONDS": 360,
-    "REDIS_CONNECTION_TIMEOUT": 5,  # 新增：连接超时时间
-    "REDIS_SOCKET_TIMEOUT": 5,  # 新增：套接字超时时间
-    "REDIS_MAX_CONNECTIONS": 20,  # 新增：最大连接数
-    "ENABLE_DEGRADED_MODE": True  # 新增：是否启用降级模式
+    "REDIS_CONNECTION_TIMEOUT": 5,
+    "REDIS_SOCKET_TIMEOUT": 5,
+    "REDIS_MAX_CONNECTIONS": 20,
+    "ENABLE_DEGRADED_MODE": True,
+    "REDIS_CLUSTER_HASH_TAG": "rl_tag"  # <--- 新增：默认哈希标签
 }
 
+
+def get_redis_cluster_hash_tag() -> Optional[str]:
+    """获取Redis集群模式下使用的哈希标签"""
+    load_config_if_changed(_CONFIG_FILE_PATH_TO_USE)
+    return _config_data_store.get("REDIS_CLUSTER_HASH_TAG", DEFAULT_CONFIG["REDIS_CLUSTER_HASH_TAG"])
 
 def _get_effective_config_path(file_path: str = None) -> str:
     """确定有效的配置路径，考虑pytest环境"""
