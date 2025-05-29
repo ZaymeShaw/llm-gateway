@@ -9,7 +9,7 @@ from fastapi import FastAPI, Request, status, HTTPException, BackgroundTasks
 from redis import exceptions as redis_exceptions
 from sse_starlette import EventSourceResponse
 
-from config import get_scenario_configs, get_redis_key_custom_prefix
+from config import get_scenario_configs, get_redis_key_custom_prefix, is_degraded_mode_enabled
 from get_logger import logger
 from models import InferRequest
 from rate_limiter import RateLimiter
@@ -46,11 +46,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                     logger.info(f"已成功删除 {deleted_count} 个并发计数键")
                 except Exception as e:
                     logger.warning(f"删除Redis并发计数键时出错: {e}")
-                    logger.warning("将在降级模式下运行")
+                    if is_degraded_mode_enabled():
+                        logger.warning("将在降级模式下运行")
+                    else:
+                        logger.error("降级模式未启用，可能影响服务稳定性")
 
     except redis_exceptions.ConnectionError as e:
         logger.warning(f"启动时无法连接到Redis: {e}")
-        logger.warning("应用将在降级模式下启动")
+        if is_degraded_mode_enabled():
+            logger.warning("应用将在降级模式下启动，限流检查将被绕过")
+        else:
+            logger.error("降级模式未启用，Redis连接失败可能导致服务不可用")
     except Exception as e:
         logger.error(f"启动时出错: {e}")
         logger.error(traceback.format_exc())
@@ -105,15 +111,20 @@ async def release_background_task(
 async def health_check():
     """健康检查端点"""
     is_healthy = redis_connection_healthy
+    degraded_mode_enabled = is_degraded_mode_enabled()
 
     health_status = {
-        "status": "healthy" if is_healthy else "degraded",
+        "status": "healthy" if is_healthy else ("degraded" if degraded_mode_enabled else "unhealthy"),
         "redis_connected": redis_connection_healthy,
+        "degraded_mode_enabled": degraded_mode_enabled,
         "service": "operational"
     }
 
     if not is_healthy:
-        health_status["message"] = "Redis连接不可用，运行在降级模式"
+        if degraded_mode_enabled:
+            health_status["message"] = "Redis连接不可用，运行在降级模式，限流检查已绕过"
+        else:
+            health_status["message"] = "Redis连接不可用，降级模式未启用，服务可能不稳定"
 
     return health_status
 
@@ -125,6 +136,23 @@ async def get_metrics():
         scenario_configs = get_scenario_configs()
         redis_prefix = get_redis_key_custom_prefix()
         metrics = {}
+
+        # 如果Redis不健康且启用了降级模式，返回特殊状态
+        if not redis_connection_healthy and is_degraded_mode_enabled():
+            for scenario_id, config in scenario_configs.items():
+                metrics[scenario_id] = {
+                    "current": 0,
+                    "min": config["min"],
+                    "max": config["min"] + config.get("extra", 0),
+                    "available": config["min"],
+                    "status": "bypassed_due_to_redis_unavailable"
+                }
+            return {
+                "redis_healthy": False,
+                "degraded_mode": True,
+                "scenarios": metrics,
+                "message": "Redis不可用，限流检查已绕过"
+            }
 
         async with get_redis_conn() as redis_conn:
             for scenario_id, config in scenario_configs.items():
@@ -143,11 +171,16 @@ async def get_metrics():
 
         return {
             "redis_healthy": redis_connection_healthy,
+            "degraded_mode": False,
             "scenarios": metrics
         }
     except Exception as e:
         logger.error(f"获取度量失败: {e}")
-        return {"error": "获取度量失败", "redis_healthy": redis_connection_healthy}
+        return {
+            "error": "获取度量失败",
+            "redis_healthy": redis_connection_healthy,
+            "degraded_mode": is_degraded_mode_enabled()
+        }
 
 
 @app.post("/gateway/infer")
@@ -166,21 +199,32 @@ async def process_item_manual_control(
             raise
         except Exception as e:
             logger.error(f"获取并发时发生意外错误: {e}")
-            # 如果是其他错误，根据配置决定是否继续
-            scenario_configs = get_scenario_configs()
-            if body_data.scenario_id in scenario_configs:
-                raise_on_limit = scenario_configs[body_data.scenario_id].get("raise_on_limit", True)
-                if raise_on_limit:
-                    raise HTTPException(
-                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                        detail="速率限制服务暂时不可用"
-                    )
-            acquired_info = {
-                "status": "error_bypassed",
-                "original_scenario_id": body_data.scenario_id,
-                "effective_scenario_id": body_data.scenario_id,
-                "keys_to_release": []
-            }
+            # 如果启用了降级模式，绕过限流继续执行
+            if is_degraded_mode_enabled():
+                logger.warning(f"意外错误发生，场景 '{body_data.scenario_id}' 绕过限流检查")
+                acquired_info = {
+                    "status": "unexpected_error_bypassed",
+                    "original_scenario_id": body_data.scenario_id,
+                    "effective_scenario_id": body_data.scenario_id,
+                    "keys_to_release": [],
+                    "message": "发生意外错误，已绕过限流检查"
+                }
+            else:
+                # 如果未启用降级模式，根据配置决定是否继续
+                scenario_configs = get_scenario_configs()
+                if body_data.scenario_id in scenario_configs:
+                    raise_on_limit = scenario_configs[body_data.scenario_id].get("raise_on_limit", True)
+                    if raise_on_limit:
+                        raise HTTPException(
+                            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="速率限制服务暂时不可用"
+                        )
+                acquired_info = {
+                    "status": "error_bypassed",
+                    "original_scenario_id": body_data.scenario_id,
+                    "effective_scenario_id": body_data.scenario_id,
+                    "keys_to_release": []
+                }
 
         # 添加后台释放任务
         if acquired_info.get("keys_to_release"):
@@ -205,8 +249,13 @@ async def process_item_manual_control(
             "effective_scenario_id": effective_scenario_id,
             "user_prompt": body_data.user_prompt,
             "acquisition_status": acquisition_status,
-            "redis_healthy": redis_connection_healthy
+            "redis_healthy": redis_connection_healthy,
+            "rate_limit_bypassed": acquisition_status.endswith("_bypassed")
         }
+
+        # 如果有额外的消息，添加到响应中
+        if acquired_info.get("message"):
+            response_payload_base["rate_limit_message"] = acquired_info["message"]
 
         if body_data.stream:
             async def gen():

@@ -7,8 +7,9 @@ from redis import exceptions as redis_exceptions
 
 from get_logger import logger
 from config import get_scenario_configs, get_redis_key_custom_prefix, \
-    get_default_redis_key_ttl_seconds, load_config_if_changed
-from redis_setup import get_redis_conn, load_lua_scripts_to_redis, get_loaded_script_shas, RedisDegradedMode
+    get_default_redis_key_ttl_seconds, load_config_if_changed, is_degraded_mode_enabled
+from redis_setup import get_redis_conn, load_lua_scripts_to_redis, get_loaded_script_shas, RedisDegradedMode, \
+    redis_connection_healthy
 
 
 class RateLimiter:
@@ -19,6 +20,23 @@ class RateLimiter:
 
     def __init__(self):
         self.degraded_mode_active = False
+
+    async def _check_redis_health_and_decide_bypass(self, scenario_id: str) -> bool:
+        """
+        检查Redis健康状态，决定是否直接绕过限流
+        返回True表示应该绕过限流，False表示继续限流检查
+        """
+        # 如果Redis连接不健康且启用了降级模式，直接绕过
+        if not redis_connection_healthy and is_degraded_mode_enabled():
+            logger.warning(f"Redis不可用，场景 '{scenario_id}' 绕过限流检查")
+            return True
+
+        # 如果Redis连接不健康且未启用降级模式，仍然尝试限流（会失败）
+        if not redis_connection_healthy and not is_degraded_mode_enabled():
+            logger.error(f"Redis不可用且降级模式未启用，场景 '{scenario_id}' 限流检查将失败")
+            return False
+
+        return False
 
     async def _get_script_shas_and_redis_conn(self) -> Tuple[str, str, Any]:
         """获取脚本SHA和Redis连接，处理脚本加载"""
@@ -56,6 +74,17 @@ class RateLimiter:
         """
         尝试为给定的场景ID获取一个并发槽
         """
+        # 首先检查Redis健康状态，决定是否绕过限流
+        should_bypass = await self._check_redis_health_and_decide_bypass(original_scenario_id)
+        if should_bypass:
+            return {
+                "status": "redis_unavailable_bypassed",
+                "original_scenario_id": original_scenario_id,
+                "effective_scenario_id": original_scenario_id,
+                "keys_to_release": [],
+                "message": "Redis不可用，已绕过限流检查"
+            }
+
         # 获取配置
         scenario_configs = get_scenario_configs()
 
@@ -191,6 +220,17 @@ class RateLimiter:
             except Exception as e:
                 logger.error(f"重新加载脚本失败: {e}")
 
+            # 如果启用了降级模式，绕过限流
+            if is_degraded_mode_enabled():
+                logger.warning(f"脚本加载失败，场景 '{original_scenario_id}' 绕过限流检查")
+                return {
+                    "status": "script_error_bypassed",
+                    "original_scenario_id": original_scenario_id,
+                    "effective_scenario_id": original_scenario_id,
+                    "keys_to_release": [],
+                    "message": "Lua脚本不可用，已绕过限流检查"
+                }
+
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="速率限制服务暂时不可用，请重试"
@@ -199,16 +239,34 @@ class RateLimiter:
         except HTTPException:
             raise
 
-        except Exception as e:
-            logger.error(f"速率限制获取期间发生错误: {type(e).__name__} - {e}", exc_info=True)
-            # 如果是降级模式，仍然允许请求通过
-            if self.degraded_mode_active:
-                logger.warning("降级模式下发生错误，允许请求通过")
+        except redis_exceptions.ConnectionError as e:
+            logger.error(f"Redis连接错误: {e}")
+            # 如果启用了降级模式，绕过限流
+            if is_degraded_mode_enabled():
+                logger.warning(f"Redis连接失败，场景 '{original_scenario_id}' 绕过限流检查")
                 return {
-                    "status": "degraded_mode_error",
+                    "status": "connection_error_bypassed",
                     "original_scenario_id": original_scenario_id,
                     "effective_scenario_id": original_scenario_id,
-                    "keys_to_release": []
+                    "keys_to_release": [],
+                    "message": "Redis连接失败，已绕过限流检查"
+                }
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="速率限制服务暂时不可用"
+            )
+
+        except Exception as e:
+            logger.error(f"速率限制获取期间发生错误: {type(e).__name__} - {e}", exc_info=True)
+            # 如果启用了降级模式，绕过限流
+            if is_degraded_mode_enabled():
+                logger.warning(f"限流检查发生错误，场景 '{original_scenario_id}' 绕过限流检查")
+                return {
+                    "status": "error_bypassed",
+                    "original_scenario_id": original_scenario_id,
+                    "effective_scenario_id": original_scenario_id,
+                    "keys_to_release": [],
+                    "message": "限流检查发生错误，已绕过限流检查"
                 }
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -221,6 +279,11 @@ class RateLimiter:
         """
         if not keys_acquired:
             logger.info("没有需要释放的键")
+            return
+
+        # 如果Redis不健康，直接跳过释放
+        if not redis_connection_healthy and is_degraded_mode_enabled():
+            logger.info(f"Redis不可用，跳过释放键: {keys_acquired}")
             return
 
         try:
@@ -270,5 +333,5 @@ class RateLimiter:
         except Exception as e:
             logger.error(f"释放并发失败: {type(e).__name__} - {e}", exc_info=True)
             # 降级模式下的错误不应该导致系统崩溃
-            if self.degraded_mode_active:
+            if is_degraded_mode_enabled():
                 logger.warning("降级模式下释放失败，继续运行")
