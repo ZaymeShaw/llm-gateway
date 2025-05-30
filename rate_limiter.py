@@ -1,10 +1,443 @@
+<<<<<<< HEAD
+import redis
+import json
+import os
+import time
+from typing import Dict, Any, Tuple, Optional
+from dataclasses import dataclass
+from contextlib import contextmanager
+=======
 # rate_limiter.py 的修复版本
 import traceback
 from typing import Dict, Any, List, Tuple
+>>>>>>> b87746964db16e7245f902c87c05131f4ff823df
 
-from fastapi import HTTPException, status
-from redis import exceptions as redis_exceptions
+@dataclass
+class AcquireResult:
+    """并发获取结果"""
+    success: bool
+    key_used: str
+    borrow_type: str  # "self", "borrowed", "rate_limit_disabled"
+    reason: str = ""
 
+<<<<<<< HEAD
+class OptimizedRateLimiter:
+    """优化后的限流器"""
+    
+    def __init__(self, redis_client: redis.Redis, config_file_path: str):
+        self.redis_client = redis_client
+        self.config_file_path = config_file_path
+        self.config = {}
+        self.config_last_modified = 0
+        
+        # 加载Lua脚本
+        self._load_lua_scripts()
+        
+        # 初始加载配置
+        self._reload_config_if_needed()
+    
+    def _load_lua_scripts(self):
+        """加载Lua脚本"""
+        # 获取并发增量脚本
+        self.lua_attempt_increment = """
+            local scenario_key = KEYS[1]
+            local scenario_borrowed_key = KEYS[2]
+            local overflow_key = KEYS[3]
+            local overflow_lent_key = KEYS[4]
+            
+            local scenario_min = tonumber(ARGV[1])
+            local scenario_extra_to_borrow = tonumber(ARGV[2])
+            local overflow_target_min = tonumber(ARGV[3])
+            local ttl = tonumber(ARGV[4])
+            local enable_rate_limit = tonumber(ARGV[5])
+            
+            if enable_rate_limit == 0 then
+                return {1, "rate_limit_disabled", ""}
+            end
+            
+            local current_scenario_self = tonumber(redis.call('GET', scenario_key) or 0)
+            local current_scenario_borrowed = tonumber(redis.call('GET', scenario_borrowed_key) or 0)
+            local current_overflow_self = tonumber(redis.call('GET', overflow_key) or 0)
+            local current_overflow_lent = tonumber(redis.call('GET', overflow_lent_key) or 0)
+            
+            if current_scenario_self < scenario_min then
+                redis.call('INCR', scenario_key)
+                if ttl > 0 then 
+                    redis.call('EXPIRE', scenario_key, ttl) 
+                end
+                return {1, scenario_key, "self"}
+            end
+            
+            if scenario_extra_to_borrow <= 0 then
+                return {0, "", "no_extra_quota"}
+            end
+            
+            if current_scenario_borrowed >= scenario_extra_to_borrow then
+                return {0, "", "borrowed_quota_exhausted"}
+            end
+            
+            local overflow_available = overflow_target_min - current_overflow_self - current_overflow_lent
+            if overflow_available <= 0 then
+                return {0, "", "overflow_quota_exhausted"}
+            end
+            
+            redis.call('INCR', scenario_borrowed_key)
+            redis.call('INCR', overflow_lent_key)
+            
+            if ttl > 0 then
+                redis.call('EXPIRE', scenario_borrowed_key, ttl)
+                redis.call('EXPIRE', overflow_lent_key, ttl)
+            end
+            
+            return {1, scenario_borrowed_key, "borrowed"}
+        """
+        
+        # 释放并发脚本
+        self.lua_decrement = """
+            local scenario_key = KEYS[1]
+            local scenario_borrowed_key = KEYS[2]
+            local overflow_key = KEYS[3]
+            local overflow_lent_key = KEYS[4]
+            
+            local key_to_decrement = ARGV[1]
+            local borrow_type = ARGV[2]
+            local enable_rate_limit = tonumber(ARGV[3])
+            
+            if enable_rate_limit == 0 or borrow_type == "rate_limit_disabled" then
+                return {1, "rate_limit_disabled"}
+            end
+            
+            if borrow_type == "self" then
+                local current_val = tonumber(redis.call('GET', scenario_key) or 0)
+                if current_val > 0 then
+                    redis.call('DECR', scenario_key)
+                end
+                return {1, "self_released"}
+                
+            elseif borrow_type == "borrowed" then
+                local current_borrowed = tonumber(redis.call('GET', scenario_borrowed_key) or 0)
+                local current_lent = tonumber(redis.call('GET', overflow_lent_key) or 0)
+                
+                if current_borrowed > 0 then
+                    redis.call('DECR', scenario_borrowed_key)
+                end
+                if current_lent > 0 then
+                    redis.call('DECR', overflow_lent_key)
+                end
+                return {1, "borrowed_released"}
+            end
+            
+            return {0, "invalid_borrow_type"}
+        """
+        
+        # 获取状态脚本
+        self.lua_get_status = """
+            local scenario_key = KEYS[1]
+            local scenario_borrowed_key = KEYS[2]
+            local overflow_key = KEYS[3]
+            local overflow_lent_key = KEYS[4]
+            
+            local scenario_min = tonumber(ARGV[1])
+            local scenario_extra = tonumber(ARGV[2])
+            local overflow_target_min = tonumber(ARGV[3])
+            
+            local scenario_self = tonumber(redis.call('GET', scenario_key) or 0)
+            local scenario_borrowed = tonumber(redis.call('GET', scenario_borrowed_key) or 0)
+            local overflow_self = tonumber(redis.call('GET', overflow_key) or 0)
+            local overflow_lent = tonumber(redis.call('GET', overflow_lent_key) or 0)
+            
+            local scenario_total = scenario_self + scenario_borrowed
+            local scenario_available_self = math.max(0, scenario_min - scenario_self)
+            local scenario_available_borrowed = math.max(0, scenario_extra - scenario_borrowed)
+            
+            local overflow_total = overflow_self + overflow_lent
+            local overflow_available = math.max(0, overflow_target_min - overflow_total)
+            
+            return {
+                scenario_self,
+                scenario_borrowed, 
+                scenario_total,
+                scenario_available_self,
+                scenario_available_borrowed,
+                overflow_self,
+                overflow_lent,
+                overflow_total,
+                overflow_available
+            }
+        """
+    
+    def _reload_config_if_needed(self):
+        """检查并重新加载配置文件（热更新）"""
+        try:
+            current_mtime = os.path.getmtime(self.config_file_path)
+            if current_mtime > self.config_last_modified:
+                with open(self.config_file_path, 'r', encoding='utf-8') as f:
+                    self.config = json.load(f)
+                self.config_last_modified = current_mtime
+                print(f"配置文件已重新加载: {self.config_file_path}")
+        except Exception as e:
+            print(f"重新加载配置文件失败: {e}")
+    
+    def _is_redis_available(self) -> bool:
+        """检查Redis是否可用"""
+        try:
+            self.redis_client.ping()
+            return True
+        except Exception:
+            return False
+    
+    def _get_redis_keys(self, scenario: str) -> Tuple[str, str, str, str]:
+        """获取Redis键名"""
+        scenario_key = f"rate_limit:{scenario}:self"
+        scenario_borrowed_key = f"rate_limit:{scenario}:borrowed"
+        
+        config = self.config.get(scenario, {})
+        overflow_to_scenario = config.get("overflow_to_scenario")
+        
+        if overflow_to_scenario:
+            overflow_key = f"rate_limit:{overflow_to_scenario}:self"
+            overflow_lent_key = f"rate_limit:{overflow_to_scenario}:lent"
+        else:
+            # 使用虚拟键名，确保Lua脚本正常执行
+            overflow_key = f"rate_limit:__dummy__:self"
+            overflow_lent_key = f"rate_limit:__dummy__:lent"
+        
+        return scenario_key, scenario_borrowed_key, overflow_key, overflow_lent_key
+    
+    def acquire_concurrency(self, scenario: str) -> AcquireResult:
+        """获取并发配额"""
+        # 热更新配置
+        self._reload_config_if_needed()
+        
+        # 服务降级：Redis不可用时直接放行
+        if not self._is_redis_available():
+            print("Redis不可用，服务降级：不进行流量控制")
+            return AcquireResult(
+                success=True,
+                key_used="redis_unavailable", 
+                borrow_type="redis_unavailable"
+            )
+        
+        # 获取配置
+        config = self.config.get(scenario, {})
+        enable_rate_limit = self.config.get("enable_rate_limit", True)
+        
+        if not enable_rate_limit:
+            return AcquireResult(
+                success=True,
+                key_used="rate_limit_disabled",
+                borrow_type="rate_limit_disabled"
+            )
+        
+        scenario_min = config.get("min", 1)
+        scenario_extra = config.get("extra", 0)
+        overflow_to_scenario = config.get("overflow_to_scenario")
+        overflow_target_min = 1  # 默认值
+        ttl = config.get("ttl", 300)  # 默认5分钟过期
+        
+        # 只有配置了overflow_to_scenario，extra才生效
+        scenario_extra_to_borrow = scenario_extra if overflow_to_scenario else 0
+        
+        # 获取目标场景的min配置
+        if overflow_to_scenario:
+            overflow_config = self.config.get(overflow_to_scenario, {})
+            overflow_target_min = overflow_config.get("min", 1)
+        
+        # 获取Redis键
+        keys = self._get_redis_keys(scenario)
+        
+        try:
+            # 执行Lua脚本
+            result = self.redis_client.eval(
+                self.lua_attempt_increment,
+                4,  # 4个keys
+                *keys,
+                scenario_min,
+                scenario_extra_to_borrow,
+                overflow_target_min,
+                ttl,
+                1 if enable_rate_limit else 0
+            )
+            
+            success = bool(result[0])
+            key_used = result[1] if len(result) > 1 else ""
+            borrow_type = result[2] if len(result) > 2 else ""
+            reason = result[3] if len(result) > 3 else ""
+            
+            return AcquireResult(
+                success=success,
+                key_used=key_used,
+                borrow_type=borrow_type,
+                reason=reason
+            )
+            
+        except Exception as e:
+            print(f"获取并发配额失败: {e}")
+            # 异常时也降级处理
+            return AcquireResult(
+                success=True,
+                key_used="error_fallback",
+                borrow_type="error_fallback"
+            )
+    
+    def release_concurrency(self, scenario: str, acquire_result: AcquireResult):
+        """释放并发配额"""
+        # 如果是降级情况，不需要释放
+        if acquire_result.borrow_type in ["redis_unavailable", "error_fallback"]:
+            return
+        
+        if not self._is_redis_available():
+            print("Redis不可用，无法释放并发配额")
+            return
+        
+        # 获取配置
+        enable_rate_limit = self.config.get("enable_rate_limit", True)
+        
+        # 获取Redis键
+        keys = self._get_redis_keys(scenario)
+        
+        try:
+            result = self.redis_client.eval(
+                self.lua_decrement,
+                4,  # 4个keys
+                *keys,
+                acquire_result.key_used,
+                acquire_result.borrow_type,
+                1 if enable_rate_limit else 0
+            )
+            
+            if result[0]:
+                print(f"成功释放并发配额: {result[1]}")
+            else:
+                print(f"释放并发配额失败: {result[1] if len(result) > 1 else 'unknown'}")
+                
+        except Exception as e:
+            print(f"释放并发配额异常: {e}")
+    
+    def get_scenario_status(self, scenario: str) -> Dict[str, Any]:
+        """获取场景状态（用于监控）"""
+        if not self._is_redis_available():
+            return {"error": "Redis不可用"}
+        
+        config = self.config.get(scenario, {})
+        scenario_min = config.get("min", 1)
+        scenario_extra = config.get("extra", 0)
+        overflow_to_scenario = config.get("overflow_to_scenario")
+        
+        overflow_target_min = 1
+        if overflow_to_scenario:
+            overflow_config = self.config.get(overflow_to_scenario, {})
+            overflow_target_min = overflow_config.get("min", 1)
+        
+        keys = self._get_redis_keys(scenario)
+        
+        try:
+            result = self.redis_client.eval(
+                self.lua_get_status,
+                4,  # 4个keys
+                *keys,
+                scenario_min,
+                scenario_extra,
+                overflow_target_min
+            )
+            
+            return {
+                "scenario": scenario,
+                "scenario_self_used": result[0],
+                "scenario_borrowed_used": result[1],
+                "scenario_total_used": result[2],
+                "scenario_self_available": result[3],
+                "scenario_borrowed_available": result[4],
+                "overflow_scenario": overflow_to_scenario,
+                "overflow_self_used": result[5],
+                "overflow_lent_used": result[6],
+                "overflow_total_used": result[7],
+                "overflow_available": result[8],
+                "config": config
+            }
+            
+        except Exception as e:
+            return {"error": f"获取状态失败: {e}"}
+    
+    @contextmanager
+    def concurrency_limit(self, scenario: str, raise_on_limit: bool = True):
+        """并发限制上下文管理器"""
+        acquire_result = self.acquire_concurrency(scenario)
+        
+        if not acquire_result.success and raise_on_limit:
+            # 根据配置决定是否抛出429错误
+            config = self.config.get(scenario, {})
+            if config.get("raise_on_limit", True):
+                from werkzeug.exceptions import TooManyRequests
+                raise TooManyRequests("并发限制已达上限")
+        
+        try:
+            yield acquire_result
+        finally:
+            if acquire_result.success:
+                self.release_concurrency(scenario, acquire_result)
+
+
+# 使用示例
+def example_usage():
+    """使用示例"""
+    import redis
+    
+    # 初始化Redis客户端
+    redis_client = redis.Redis(host='localhost', port=6379, db=0)
+    
+    # 初始化限流器
+    rate_limiter = OptimizedRateLimiter(redis_client, 'rate_limit_config.json')
+    
+    # 示例配置文件内容 (rate_limit_config.json):
+    """
+    {
+        "enable_rate_limit": true,
+        "scenario_a": {
+            "min": 5,
+            "extra": 3,
+            "overflow_to_scenario": "scenario_b",
+            "raise_on_limit": true,
+            "ttl": 300
+        },
+        "scenario_b": {
+            "min": 10,
+            "extra": 0,
+            "raise_on_limit": false,
+            "ttl": 300
+        }
+    }
+    """
+    
+    # 方式1: 手动获取/释放
+    result = rate_limiter.acquire_concurrency("scenario_a")
+    if result.success:
+        try:
+            # 处理业务逻辑
+            print(f"获取并发成功: {result.borrow_type}")
+        finally:
+            rate_limiter.release_concurrency("scenario_a", result)
+    else:
+        print(f"获取并发失败: {result.reason}")
+    
+    # 方式2: 使用上下文管理器（推荐）
+    try:
+        with rate_limiter.concurrency_limit("scenario_a", raise_on_limit=True) as result:
+            if result.success:
+                print(f"正在处理请求，使用配额类型: {result.borrow_type}")
+                # 处理业务逻辑
+            else:
+                print("并发限制生效，但不抛出异常")
+    except Exception as e:
+        print(f"请求被限流: {e}")
+    
+    # 监控场景状态
+    status = rate_limiter.get_scenario_status("scenario_a")
+    print(f"场景状态: {status}")
+
+if __name__ == "__main__":
+    example_usage()
+=======
 from get_logger import logger
 from config import (
     get_scenario_configs, get_redis_key_custom_prefix,
@@ -420,3 +853,4 @@ class RateLimiter:
             logger.error(f"释放并发失败: {type(e).__name__} - {e}", exc_info=True)  #
             if self.degraded_mode_active:  #
                 logger.warning(f"降级模式下释放并发时发生错误: {keys_acquired}, 错误: {e}")  #
+>>>>>>> b87746964db16e7245f902c87c05131f4ff823df
