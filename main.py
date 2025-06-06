@@ -6,6 +6,9 @@ from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
 from fastapi import FastAPI, Request, status, HTTPException, BackgroundTasks
+from fastapi.staticfiles import StaticFiles
+from fastapi.openapi.docs import get_swagger_ui_html, get_redoc_html
+from fastapi.responses import HTMLResponse
 from redis import exceptions as redis_exceptions
 from sse_starlette import EventSourceResponse
 
@@ -59,9 +62,39 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 app = FastAPI(
     title="速率限制服务",
     lifespan=lifespan,
-    docs_url="/docs",
-    redoc_url="/redoc"
+    docs_url=None,
+    redoc_url=None
 )
+
+app.mount("/static", StaticFiles(directory="static"), name="static")
+
+# 创建一个新的路由来提供 Swagger UI 文档
+@app.get("/docs", include_in_schema=False)
+async def custom_swagger_ui_html() -> HTMLResponse:
+    """
+    提供自定义的 Swagger UI 页面，从本地加载静态资源。
+    """
+    return get_swagger_ui_html(
+        openapi_url=app.openapi_url,
+        title=app.title + " - Swagger UI",
+        oauth2_redirect_url=app.swagger_ui_oauth2_redirect_url,
+        # 指定使用我们本地的 JS 和 CSS 文件
+        swagger_js_url="/static/swagger-ui-5.24.0/dist/swagger-ui-bundle.js",
+        swagger_css_url="/static/swagger-ui-5.24.0/dist/swagger-ui.css",
+    )
+
+# 创建一个新的路由来提供 ReDoc 文档
+@app.get("/redoc", include_in_schema=False)
+async def redoc_html() -> HTMLResponse:
+    """
+    提供自定义的 ReDoc 页面，从本地加载静态资源。
+    """
+    return get_redoc_html(
+        openapi_url=app.openapi_url,
+        title=app.title + " - ReDoc",
+        # 指定使用我们本地的 JS 文件
+        redoc_js_url="/static/redoc-2.5.0/redoc.standalone.js",
+    )
 
 limiter = RateLimiter()
 
