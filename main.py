@@ -8,7 +8,7 @@ from typing import AsyncGenerator
 from fastapi import FastAPI, Request, status, HTTPException, BackgroundTasks
 from fastapi.staticfiles import StaticFiles
 from fastapi.openapi.docs import get_swagger_ui_html, get_redoc_html
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from redis import exceptions as redis_exceptions
 from sse_starlette import EventSourceResponse
 
@@ -152,61 +152,92 @@ async def health_check():
     return health_status
 
 
-@app.get("/metrics")
+@app.get("/metrics", tags=["监控"])
 async def get_metrics():
-    """获取当前的并发度量"""
+    """
+    以JSON格式提供所有场景的详细、实时状态指标。
+    """
+    final_metrics = {}
     scenario_configs = get_scenario_configs()
     redis_prefix = get_redis_key_custom_prefix()
-    metrics = {}
-    redis_is_healthy = True  # 假设健康，后续会更新
 
-    try:
-        async with get_redis_conn() as redis_conn:
-            if isinstance(redis_conn, RedisDegradedMode):
-                redis_is_healthy = False
-                for scenario_id, config in scenario_configs.items():
-                    metrics[scenario_id] = {
-                        "current": 0,
-                        "min": config["min"],
-                        "max": config["min"] + config.get("extra", 0),
-                        "available": config["min"],
-                        "status": "bypassed_due_to_redis_unavailable"
-                    }
-                return {
-                    "redis_healthy": redis_is_healthy,
-                    "degraded_mode": True,
-                    "scenarios": metrics,
-                    "message": "Redis不可用，限流检查已绕过"
-                }
+    async with get_redis_conn() as redis_conn:
+        if isinstance(redis_conn, RedisDegradedMode):
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"status": "error", "message": "Metrics are unavailable in Redis degraded mode."}
+            )
 
-            # Redis is connected
-            for scenario_id, config in scenario_configs.items():
-                key = f"{redis_prefix}{scenario_id}"
-                try:
-                    current_count = int(await redis_conn.get(key) or 0)
-                    metrics[scenario_id] = {
-                        "current": current_count,
-                        "min": config["min"],
-                        "max": config["min"] + config.get("extra", 0),
-                        "available": max(0, config["min"] - current_count)
-                    }
-                except Exception as e:
-                    logger.error(f"获取场景 {scenario_id} 的度量失败: {e}")
-                    metrics[scenario_id] = {"error": str(e)}
-                    redis_is_healthy = False  # Mark as unhealthy if a command fails
+        # 1. 预处理：找出谁溢出到了谁
+        # a. 找出每个场景的消费者（即哪些场景会溢出到它这里）
+        #    例如: overflow_consumers['S2'] = ['S1'] 表示 S1 会溢出到 S2
+        overflow_consumers = {}
+        for scenario_id, config in scenario_configs.items():
+            overflow_target = config.get("overflow_to_scenario")
+            if overflow_target:
+                if overflow_target not in overflow_consumers:
+                    overflow_consumers[overflow_target] = []
+                overflow_consumers[overflow_target].append(scenario_id)
 
-        return {
-            "redis_healthy": redis_is_healthy,
-            "degraded_mode": not redis_is_healthy and is_degraded_mode_enabled(),
-            "scenarios": metrics
-        }
-    except Exception as e:
-        logger.error(f"获取度量失败: {e}")
-        return {
-            "error": "获取度量失败",
-            "redis_healthy": False,
-            "degraded_mode": is_degraded_mode_enabled()
-        }
+        # 2. 构造所有需要查询的Redis Keys
+        keys_to_fetch = {}  # 使用字典来存储key和它所属的场景 {redis_key: target_scenario_id}
+        for scenario_id in scenario_configs:
+            # a. 每个场景自身的主使用量 Key
+            #    Hash Tag为自身ID，Key名也为自身ID
+            main_key = f"{redis_prefix}{{{scenario_id}}}:{scenario_id}"
+            keys_to_fetch[main_key] = scenario_id
+
+            # b. 其他场景溢出到此场景所产生的 Key
+            #    Lua脚本中，S1溢出到S2时，会INCR "prefix{S1}:S2"
+            if scenario_id in overflow_consumers:
+                for consumer_id in overflow_consumers[scenario_id]:
+                    # Hash Tag为消费者(consumer_id)的ID，Key名为本场景(scenario_id)的ID
+                    overflow_key = f"{redis_prefix}{{{consumer_id}}}:{scenario_id}"
+                    keys_to_fetch[overflow_key] = scenario_id
+
+        if not keys_to_fetch:
+            return JSONResponse(content={})
+
+        # 3. 并发获取所有Key的值
+        key_list = list(keys_to_fetch.keys())
+        tasks = [redis_conn.get(key) for key in key_list]
+        values = await asyncio.gather(*tasks, return_exceptions=True)
+
+        # 4. 聚合计算每个场景的真实总负载 (current)
+        current_totals = {scenario_id: 0 for scenario_id in scenario_configs}
+        for i, value in enumerate(values):
+            if isinstance(value, Exception) or value is None:
+                continue
+
+            key = key_list[i]
+            # 这个key的值，应该累加到它所影响的目标场景上
+            target_scenario = keys_to_fetch[key]
+            current_totals[target_scenario] += int(value)
+
+        # 5. 基于总负载计算最终指标并格式化输出
+        for scenario_id, config in scenario_configs.items():
+            min_limit = config.get("min", 0)
+            extra_allowance = config.get("extra", 0) if config.get("overflow_to_scenario") else 0
+            max_limit = min_limit + extra_allowance
+
+            current = current_totals[scenario_id]
+            available = max(0, max_limit - current)
+
+            status = "available"
+            if current >= max_limit:
+                status = "limited"
+            elif current >= min_limit:
+                status = "overflowing"
+
+            final_metrics[scenario_id] = {
+                "current": current,
+                "min": min_limit,
+                "max": max_limit,
+                "available": available,
+                "status": status,
+            }
+
+    return final_metrics
 
 
 @app.post("/gateway/infer")
