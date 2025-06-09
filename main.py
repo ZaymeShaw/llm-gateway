@@ -5,7 +5,7 @@ import traceback
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
-from fastapi import FastAPI, Request, status, HTTPException, BackgroundTasks
+from fastapi import FastAPI, Request, status as _status, HTTPException, BackgroundTasks
 from fastapi.staticfiles import StaticFiles
 from fastapi.openapi.docs import get_swagger_ui_html, get_redoc_html
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -169,8 +169,6 @@ async def get_metrics():
             )
 
         # 1. 预处理：找出谁溢出到了谁
-        # a. 找出每个场景的消费者（即哪些场景会溢出到它这里）
-        #    例如: overflow_consumers['S2'] = ['S1'] 表示 S1 会溢出到 S2
         overflow_consumers = {}
         for scenario_id, config in scenario_configs.items():
             overflow_target = config.get("overflow_to_scenario")
@@ -180,20 +178,23 @@ async def get_metrics():
                 overflow_consumers[overflow_target].append(scenario_id)
 
         # 2. 构造所有需要查询的Redis Keys
-        keys_to_fetch = {}  # 使用字典来存储key和它所属的场景 {redis_key: target_scenario_id}
-        for scenario_id in scenario_configs:
-            # a. 每个场景自身的主使用量 Key
-            #    Hash Tag为自身ID，Key名也为自身ID
+        # keys_to_fetch 的 value 变为元组 (purpose, scenario_id)
+        # purpose: 'load' 表示用于计算总负载; 'borrowed' 表示场景借用了多少
+        keys_to_fetch = {}
+        for scenario_id, config in scenario_configs.items():
+            # a. 计算总负载(load)的 Keys
             main_key = f"{redis_prefix}{{{scenario_id}}}:{scenario_id}"
-            keys_to_fetch[main_key] = scenario_id
-
-            # b. 其他场景溢出到此场景所产生的 Key
-            #    Lua脚本中，S1溢出到S2时，会INCR "prefix{S1}:S2"
+            keys_to_fetch[main_key] = ('load', scenario_id)
             if scenario_id in overflow_consumers:
                 for consumer_id in overflow_consumers[scenario_id]:
-                    # Hash Tag为消费者(consumer_id)的ID，Key名为本场景(scenario_id)的ID
                     overflow_key = f"{redis_prefix}{{{consumer_id}}}:{scenario_id}"
-                    keys_to_fetch[overflow_key] = scenario_id
+                    keys_to_fetch[overflow_key] = ('load', scenario_id)
+
+            # b. 计算场景自身借用量(borrowed)的 Key
+            overflow_target = config.get("overflow_to_scenario")
+            if overflow_target:
+                borrower_key = f"{redis_prefix}{{{scenario_id}}}:{scenario_id}_borrowed_from_{overflow_target}"
+                keys_to_fetch[borrower_key] = ('borrowed', scenario_id)
 
         if not keys_to_fetch:
             return JSONResponse(content={})
@@ -203,16 +204,22 @@ async def get_metrics():
         tasks = [redis_conn.get(key) for key in key_list]
         values = await asyncio.gather(*tasks, return_exceptions=True)
 
-        # 4. 聚合计算每个场景的真实总负载 (current)
+        # 4. 聚合计算每个场景的各项指标
         current_totals = {scenario_id: 0 for scenario_id in scenario_configs}
+        borrowed_values = {scenario_id: 0 for scenario_id in scenario_configs}
+
         for i, value in enumerate(values):
             if isinstance(value, Exception) or value is None:
                 continue
 
             key = key_list[i]
-            # 这个key的值，应该累加到它所影响的目标场景上
-            target_scenario = keys_to_fetch[key]
-            current_totals[target_scenario] += int(value)
+            purpose, target_id = keys_to_fetch[key]
+            val = int(value)
+
+            if purpose == 'load':
+                current_totals[target_id] += val
+            elif purpose == 'borrowed':
+                borrowed_values[target_id] = val
 
         # 5. 基于总负载计算最终指标并格式化输出
         for scenario_id, config in scenario_configs.items():
@@ -231,6 +238,7 @@ async def get_metrics():
 
             final_metrics[scenario_id] = {
                 "current": current,
+                "borrowed": borrowed_values[scenario_id],  # <-- 新增指标
                 "min": min_limit,
                 "max": max_limit,
                 "available": available,
@@ -323,7 +331,7 @@ async def process_item_manual_control(
             exc_info=True
         )
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            status_code=_status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="内部处理错误"
         )
 
