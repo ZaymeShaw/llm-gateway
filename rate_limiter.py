@@ -20,23 +20,6 @@ class RateLimiter:
     def __init__(self):
         self.degraded_mode_active = False
 
-    async def _check_redis_health_and_decide_bypass(self, scenario_id: str) -> bool:
-        """
-        检查Redis健康状态，决定是否直接绕过限流
-        返回True表示应该绕过限流，False表示继续限流检查
-        """
-        # 如果Redis连接不健康且启用了降级模式，直接绕过
-        if not redis_connection_healthy and is_degraded_mode_enabled():
-            logger.warning(f"Redis不可用，场景 '{scenario_id}' 绕过限流检查")
-            return True
-
-        # 如果Redis连接不健康且未启用降级模式，仍然尝试限流（会失败）
-        if not redis_connection_healthy and not is_degraded_mode_enabled():
-            logger.error(f"Redis不可用且降级模式未启用，场景 '{scenario_id}' 限流检查将失败")
-            return False
-
-        return False
-
     async def _get_script_shas_and_redis_conn(self) -> Tuple[str, str, Any]:
         """获取脚本SHA和Redis连接，处理脚本加载"""
         current_script_sha_attempt, current_script_sha_release = await get_loaded_script_shas()
@@ -110,8 +93,14 @@ class RateLimiter:
             config = scenario_configs[original_scenario_id]
             raise_on_limit_flag = config.get("raise_on_limit", True)
 
+            # --- 代码修改开始 ---
+
+            # 使用 Hash Tag 来确保相关的key在Redis Cluster中位于同一个slot
+            # 我们统一使用 original_scenario_id 作为 tag
+            tag = original_scenario_id
+
             # 主场景的键和min值
-            scenario_key = f"{redis_prefix}{original_scenario_id}"
+            scenario_key = f"{redis_prefix}{{{tag}}}:{original_scenario_id}"
             scenario_min_val = config["min"]
 
             # 准备溢出相关的键和参数
@@ -123,15 +112,17 @@ class RateLimiter:
             overflow_scenario_id_cfg = config.get("overflow_to_scenario")
             if overflow_scenario_id_cfg and overflow_scenario_id_cfg in scenario_configs:
                 borrower_extra_allowance = config.get("extra", 0)
-                # 新逻辑: 构造一个独立的键来追踪该场景已借用的数量
-                borrower_usage_key = f"{redis_prefix}{original_scenario_id}_borrowed_from_{overflow_scenario_id_cfg}"
 
-                # 被借用场景的键
-                overflow_target_key = f"{redis_prefix}{overflow_scenario_id_cfg}"
+                # 为借用键和溢出目标键也使用相同的tag，以确保集群兼容性
+                borrower_usage_key = f"{redis_prefix}{{{tag}}}:{original_scenario_id}_borrowed_from_{overflow_scenario_id_cfg}"
+                overflow_target_key = f"{redis_prefix}{{{tag}}}:{overflow_scenario_id_cfg}"
+
                 overflow_config = scenario_configs[overflow_scenario_id_cfg]
                 overflow_target_min_val = overflow_config["min"]
             elif overflow_scenario_id_cfg:
                 logger.warning(f"溢出目标场景 '{overflow_scenario_id_cfg}' 在配置中未找到。")
+
+            # --- 代码修改结束 ---
 
             # 为Lua脚本组装键列表
             keys_for_attempt = [
@@ -187,7 +178,8 @@ class RateLimiter:
                 logger.info(f"  状态：场景 '{original_scenario_id}' 使用自身容量成功获取配额")
                 acquired_keys_to_release.append(key1_from_script)
             elif success_code == 2:  # 通过溢出成功
-                overflow_scenario_name = overflow_target_key.replace(redis_prefix, "")
+                # 注意：由于使用了hash tag，key的名称包含了tag，这里的解析可能需要调整
+                overflow_scenario_name = overflow_target_key.replace(redis_prefix, "").split(":")[-1]
                 logger.info(f"  状态：场景 '{original_scenario_id}' 通过溢出到 '{overflow_scenario_name}' 成功获取配额")
                 # 新脚本返回了两个需要释放的键
                 if key1_from_script: acquired_keys_to_release.append(key1_from_script)
@@ -263,14 +255,15 @@ class RateLimiter:
             )
 
     async def release_concurrency(self, keys_acquired: List[str]):
-        """释放并发槽 (代码保持不变)"""
-        # ... 此处代码与原文件一致，为简洁省略 ...
+        """
+        释放并发槽。
+        此版本经过修改，以兼容Redis集群模式，并修正了Lua脚本的参数传递。
+        """
         if not keys_acquired:
             logger.info("没有需要释放的键")
             return
 
         try:
-            # Check if we're in degraded mode from the start
             async with get_redis_conn() as conn:
                 if isinstance(conn, RedisDegradedMode):
                     logger.info(f"Redis不可用，跳过释放键: {keys_acquired}")
@@ -286,46 +279,57 @@ class RateLimiter:
                 redis_prefix = get_redis_key_custom_prefix()
                 default_ttl = get_default_redis_key_ttl_seconds()
 
-                keys_for_release = [keys_acquired[0]]
-                if len(keys_acquired) > 1:
-                    keys_for_release.append(keys_acquired[1])
-                else:
-                    keys_for_release.append("")
+                # --- 代码修改开始 ---
+                # 为了兼容Redis集群，我们遍历每个获取到的key，并单独调用EVALSHA进行释放。
 
-                results = await conn.evalsha(
-                    current_script_sha_release,
-                    len(keys_for_release),
-                    *keys_for_release,
-                    str(default_ttl)
-                )
+                for key_to_release in keys_acquired:
+                    if not key_to_release:
+                        continue
 
-                for i, key_name in enumerate(keys_for_release):
-                    if key_name and i < len(results):
-                        current_concurrency = results[i]
-                        if isinstance(current_concurrency, (int, str)):
-                            try:
-                                current_concurrency = int(current_concurrency)
-                                # Note: The key for borrowed counts won't be in scenario_configs, so we just log it
-                                scenario_id_from_key = key_name.replace(redis_prefix, "")
-                                if scenario_id_from_key in scenario_configs:
-                                    config_min = scenario_configs[scenario_id_from_key]["min"]
-                                    available_slots = max(0, config_min - current_concurrency)
-                                    logger.info(
-                                        f"已释放并发: 场景 '{scenario_id_from_key}', "
-                                        f"当前计数: {current_concurrency}, "
-                                        f"可用槽位: {available_slots}"
-                                    )
-                                else:
-                                    logger.info(
-                                        f"已释放并发: 键 '{key_name}', "
-                                        f"当前计数: {current_concurrency}"
-                                    )
-                            except (ValueError, TypeError):
-                                logger.warning(f"无法解析键 '{key_name}' 的释放结果")
+                    try:
+                        # 正确的调用方式：
+                        # numkeys = 1: 告知Redis只有一个Key需要路由。
+                        # key_to_release: 作为 KEYS[1] 传递。
+                        # str(default_ttl): 作为 ARGV[1] 传递。
+                        # Lua脚本内部会判断KEYS的数量，并安全地处理只有一个Key的情况。
+                        results = await conn.evalsha(
+                            current_script_sha_release,
+                            1,  # 告知Redis命令中只有1个key用于路由
+                            key_to_release,
+                            str(default_ttl)
+                        )
+
+                        # Lua脚本返回一个包含两个元素（new_val1, new_val2）的列表。
+                        # 我们只关心第一个与我们释放的key相关的结果。
+                        if results and len(results) > 0:
+                            current_concurrency = results[0]
+                            if isinstance(current_concurrency, (int, str)):
+                                try:
+                                    current_concurrency = int(current_concurrency)
+                                    scenario_id_from_key = key_to_release.replace(redis_prefix, "").split(":")[-1]
+                                    if scenario_id_from_key in scenario_configs:
+                                        config_min = scenario_configs[scenario_id_from_key]["min"]
+                                        available_slots = max(0, config_min - current_concurrency)
+                                        logger.info(
+                                            f"已释放并发: 场景 '{scenario_id_from_key}', "
+                                            f"当前计数: {current_concurrency}, "
+                                            f"可用槽位: {available_slots}"
+                                        )
+                                    else:
+                                        logger.info(
+                                            f"已释放并发: 键 '{key_to_release}', "
+                                            f"当前计数: {current_concurrency}"
+                                        )
+                                except (ValueError, TypeError):
+                                    logger.warning(f"无法解析键 '{key_to_release}' 的释放结果")
+
+                    except redis_exceptions.ResponseError as e:
+                        # 专门捕获并记录来自Lua脚本的执行错误
+                        logger.error(f"释放键 '{key_to_release}' 时发生Lua脚本错误: {e}", exc_info=True)
+                    except Exception as e:
+                        logger.error(f"释放键 '{key_to_release}' 时发生未知错误: {e}", exc_info=True)
 
         except redis_exceptions.ConnectionError as e:
-            # If connection fails during release, log it but don't crash.
-            # Especially in degraded mode, this is expected.
             logger.warning(f"释放并发时Redis连接失败: {e}。键: {keys_acquired}")
         except Exception as e:
             logger.error(f"释放并发失败: {type(e).__name__} - {e}", exc_info=True)

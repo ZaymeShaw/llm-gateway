@@ -1,6 +1,6 @@
 # depends/redis_setup.py
 import redis.asyncio as aioredis
-from redis.asyncio.cluster import RedisCluster
+from redis.asyncio.cluster import RedisCluster, ClusterNode
 from redis import exceptions as redis_exceptions
 from typing import Optional, Tuple, Union
 import asyncio
@@ -135,6 +135,7 @@ class RedisDegradedMode:
     async def ping(self):
         pass  # Degraded mode ping always succeeds
 
+
 # 降级模式实例
 degraded_redis = RedisDegradedMode()
 
@@ -159,14 +160,17 @@ async def init_redis_cluster():
                 if not cluster_nodes:
                     raise ValueError("启用了集群模式但未配置集群节点")
                 logger.info(f"正在初始化Redis集群，节点: {cluster_nodes}")
+                nodes = [ClusterNode(host=node.split(':')[0], port=node.split(':')[1]) for node in
+                         cluster_nodes]
+                logger.info(f"节点：{nodes}")
                 redis_client = RedisCluster(
-                    startup_nodes=[{"host": node.split(":")[0], "port": int(node.split(":")[1])}
-                                   for node in cluster_nodes],
+                    startup_nodes=nodes,
                     decode_responses=True,
-                    skip_full_coverage_check=True,
-                    max_connections_per_node=get_redis_max_connections() // len(cluster_nodes),
-                    socket_connect_timeout=get_redis_connection_timeout(),
-                    socket_timeout=get_redis_socket_timeout()
+                    # password="",
+                    # skip_full_coverage_check=True,
+                    # max_connections_per_node=get_redis_max_connections() // len(cluster_nodes),
+                    # socket_connect_timeout=get_redis_connection_timeout(),
+                    # socket_timeout=get_redis_socket_timeout()
                 )
             else:
                 actual_redis_url = get_redis_url()

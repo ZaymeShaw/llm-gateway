@@ -34,16 +34,19 @@
     }
   },
   "REDIS_URL": "redis://localhost:6379",
-  "REDIS_CLUSTER_ENABLED": false,
+  "REDIS_CLUSTER_ENABLED": true,
   "REDIS_CLUSTER_NODES": [
-    "localhost:7000",
-    "localhost:7001",
-    "localhost:7002"
+    "192.168.8.14:6379",
+    "192.168.8.14:6380",
+    "192.168.8.14:6381",
+    "192.168.8.14:6382",
+    "192.168.8.14:6383",
+    "192.168.8.14:6384"
   ],
   "REDIS_KEY_CUSTOM_PREFIX": "llm_gateway_limit_",
   "DEFAULT_REDIS_KEY_TTL_SECONDS": 360,
-  "REDIS_CONNECTION_TIMEOUT": 1,
-  "REDIS_SOCKET_TIMEOUT": 1,
+  "REDIS_CONNECTION_TIMEOUT": 5,
+  "REDIS_SOCKET_TIMEOUT": 5,
   "REDIS_MAX_CONNECTIONS": 20,
   "ENABLE_DEGRADED_MODE": true,
   "REDIS_CLUSTER_HASH_TAG": "rl_tag"
