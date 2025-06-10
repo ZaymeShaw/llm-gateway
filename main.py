@@ -164,7 +164,7 @@ async def get_metrics():
     async with get_redis_conn() as redis_conn:
         if isinstance(redis_conn, RedisDegradedMode):
             return JSONResponse(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                status_code=_status.HTTP_503_SERVICE_UNAVAILABLE,
                 content={"status": "error", "message": "Metrics are unavailable in Redis degraded mode."}
             )
 
