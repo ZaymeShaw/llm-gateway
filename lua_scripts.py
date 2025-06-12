@@ -1,122 +1,154 @@
 # llm-gateway/lua_scripts.py
 
-# --- Lua脚本 ---
-
 LUA_SCRIPT_ATTEMPT_INCREMENT: str = """
 -- KEYS[1]: main_scenario_key (例如: llm_gateway_limit_S1)
 -- KEYS[2]: borrower_usage_key (例如: llm_gateway_limit_S1_borrowed_from_S2)
--- KEYS[3]: overflow_target_key (例如: llm_gateway_limit_S2)
+-- KEYS[3]: overflow_target_self_key (例如: llm_gateway_limit_S2_self)
+-- KEYS[4]: overflow_target_borrowed_key (例如: llm_gateway_limit_S2_borrowed)
 
 -- ARGV[1]: main_scenario_min (主场景的min值)
 -- ARGV[2]: borrower_extra_allowance (借用方允许借用的extra值)
 -- ARGV[3]: overflow_target_min (被借用场景的min值)
 -- ARGV[4]: ttl_seconds (键的生存时间)
+-- ARGV[5]: main_scenario_total_capacity (主场景总容量 = min + extra)
 
 local main_key = KEYS[1]
 local borrower_usage_key = KEYS[2]
-local overflow_target_key = KEYS[3]
+local overflow_target_self_key = KEYS[3]
+local overflow_target_borrowed_key = KEYS[4]
 
--- 如果主键为空，则无法处理
 if main_key == "" then return {0, "", ""} end
 
 local main_min = tonumber(ARGV[1])
+local borrower_extra = tonumber(ARGV[2])
+local overflow_target_min = tonumber(ARGV[3])
 local ttl = tonumber(ARGV[4])
+local main_total_capacity = tonumber(ARGV[5])  -- 新增：主场景总容量
 
--- 步骤 1: 尝试使用主场景自身的容量 (min)
+-- 步骤 1: 检查主场景的总使用量（包括自身使用和借用使用）
 local main_val = tonumber(redis.call('GET', main_key) or 0)
-if main_val < main_min then
-  redis.call('INCR', main_key)
-  if ttl > 0 then redis.call('EXPIRE', main_key, ttl) end
-  -- 返回码 1: 使用主场景容量成功。需要释放的键是 main_key。
-  return {1, main_key, ""}
-end
+local borrower_usage_val = tonumber(redis.call('GET', borrower_usage_key) or 0)
+local main_total_usage = main_val + borrower_usage_val
 
--- 步骤 2: 主场景容量已满，检查是否配置了溢出。
--- 如果 borrower_usage_key 或 overflow_target_key 为空，表示未配置溢出。
-if borrower_usage_key == "" or overflow_target_key == "" then
+-- 步骤 2: 首先检查主场景总容量是否已满
+if main_total_usage >= main_total_capacity then
+    -- 主场景总容量已满，无法获取更多并发
     return {0, "", ""}
 end
 
-local borrower_extra = tonumber(ARGV[2])
-local overflow_target_min = tonumber(ARGV[3])
+-- 步骤 3: 尝试使用主场景自身的容量 (min部分)
+if main_val < main_min then
+    redis.call('INCR', main_key)
+    if ttl > 0 then redis.call('EXPIRE', main_key, ttl) end
+    return {1, main_key, ""}
+end
 
--- 步骤 3: 检查借用方是否已用尽其 'extra' 配额。
-local borrower_usage_val = tonumber(redis.call('GET', borrower_usage_key) or 0)
+-- 步骤 4: 主场景min容量已满，但总容量未满，检查是否可以借用
+if borrower_usage_key == "" or overflow_target_self_key == "" or overflow_target_borrowed_key == "" then
+    -- 没有配置溢出场景，无法继续
+    return {0, "", ""}
+end
+
+-- 步骤 5: 检查借用方是否还有额度（extra部分）
 if borrower_usage_val >= borrower_extra then
-  -- 返回码 0: 失败, 借用方已无更多可用配额。
-  return {0, "", ""}
+    -- 借用额度已用完
+    return {0, "", ""}
 end
 
--- 步骤 4: 检查溢出目标场景是否有可用容量。
-local overflow_target_val = tonumber(redis.call('GET', overflow_target_key) or 0)
-if overflow_target_val >= overflow_target_min then
-  -- 返回码 0: 失败, 溢出目标场景已满。
-  return {0, "", ""}
+-- 步骤 6: 检查溢出目标场景的容量
+-- 使用原子操作防止竞态条件
+local new_overflow_target_borrowed_val = redis.call('INCR', overflow_target_borrowed_key)
+local overflow_target_self_val = tonumber(redis.call('GET', overflow_target_self_key) or 0)
+local new_overflow_total = overflow_target_self_val + new_overflow_target_borrowed_val
+
+-- 如果增量后超过目标场景限制，回滚
+if new_overflow_total > overflow_target_min then
+    redis.call('DECR', overflow_target_borrowed_key)
+    return {0, "", ""}
 end
 
--- 步骤 5: 成功! 通过溢出获取并发。
--- 增加借用方的 "已借用" 计数。
+-- 步骤 7: 成功通过溢出获取并发，更新借用方计数
 redis.call('INCR', borrower_usage_key)
-if ttl > 0 then redis.call('EXPIRE', borrower_usage_key, ttl) end
+if ttl > 0 then 
+    redis.call('EXPIRE', borrower_usage_key, ttl)
+    redis.call('EXPIRE', overflow_target_borrowed_key, ttl)
+end
 
--- 增加溢出目标场景的 "被使用" 计数。
-redis.call('INCR', overflow_target_key)
-if ttl > 0 then redis.call('EXPIRE', overflow_target_key, ttl) end
+-- 返回码 2: 通过溢出成功
+return {2, borrower_usage_key, overflow_target_borrowed_key}
 
--- 返回码 2: 通过溢出成功。需要释放的键是 borrower_usage_key 和 overflow_target_key。
-return {2, borrower_usage_key, overflow_target_key}
 """
-"""尝试增加并发计数的Lua脚本"""
 
 LUA_SCRIPT_RELEASE_CONCURRENCY: str = """
 -- KEYS[1]: primary_scenario_key_to_decrement (需要减少计数的主场景键)
--- KEYS[2]: secondary_scenario_key_to_decrement (需要减少计数的次场景键，如果没有则为"")
+-- KEYS[2]: secondary_scenario_key_to_decrement (可选的次场景键)
 -- ARGV[1]: ttl_seconds (用于在计数大于0时刷新TTL)
 
 local key1 = KEYS[1]
-local key2 = ""
-if #KEYS > 1 then
+local key2 = nil
+if #KEYS > 1 and KEYS[2] ~= "" then
     key2 = KEYS[2]
 end
 local ttl = tonumber(ARGV[1])
 
-local new_val1 = -1 -- 如果key1未处理或不存在以进行DECR，则为默认值
-local val1_exists = redis.call('EXISTS', key1)
-if val1_exists == 1 then
-    local current_val1 = tonumber(redis.call('GET', key1) or 0)
-    if current_val1 > 0 then
-        new_val1 = redis.call('DECR', key1)
-        if new_val1 == 0 then
-            redis.call('DEL', key1) -- 如果计数为0，则删除键
-        elseif ttl > 0 then
-            redis.call('EXPIRE', key1, ttl) -- 如果计数 > 0，刷新TTL
+local function decrement_key(key)
+    if not key or key == "" then
+        return -1
+    end
+
+    local val_exists = redis.call('EXISTS', key)
+    if val_exists == 1 then
+        local current_val = tonumber(redis.call('GET', key) or 0)
+        if current_val > 0 then
+            local new_val = redis.call('DECR', key)
+            if new_val == 0 then
+                redis.call('DEL', key)
+            elseif ttl > 0 then
+                redis.call('EXPIRE', key, ttl)
+            end
+            return new_val
+        else
+            return current_val
         end
     else
-        new_val1 = current_val1 -- 已经是0或更小 (虽然不应该小于0)
+        return 0
     end
-else
-    new_val1 = 0 -- 键不存在，有效计数为0
 end
 
-local new_val2 = -1 -- 如果key2未处理或不存在以进行DECR，则为默认值
-if key2 ~= "" then
-    local val2_exists = redis.call('EXISTS', key2)
-    if val2_exists == 1 then
-        local current_val2 = tonumber(redis.call('GET', key2) or 0)
-        if current_val2 > 0 then
-            new_val2 = redis.call('DECR', key2)
-            if new_val2 == 0 then
-                redis.call('DEL', key2) -- 如果计数为0，则删除键
-            elseif ttl > 0 then
-                redis.call('EXPIRE', key2, ttl) -- 如果计数 > 0，刷新TTL
-            end
-        else
-            new_val2 = current_val2 -- 已经是0或更小
-        end
-    else
-        new_val2 = 0 -- 键不存在，有效计数为0
-    end
-end
-return {new_val1, new_val2} -- 返回两个键的最新计数值
+local new_val1 = decrement_key(key1)
+local new_val2 = decrement_key(key2)
+
+return {new_val1, new_val2}
 """
-"""释放并发计数的Lua脚本"""
+
+# 新增：处理目标场景自身请求的脚本
+LUA_SCRIPT_ATTEMPT_TARGET_SCENARIO: str = """
+-- KEYS[1]: target_scenario_self_key 
+-- KEYS[2]: target_scenario_borrowed_key 
+
+-- ARGV[1]: target_scenario_min 
+-- ARGV[2]: ttl_seconds 
+
+local target_self_key = KEYS[1]
+local target_borrowed_key = KEYS[2]
+
+local target_min = tonumber(ARGV[1])
+local ttl = tonumber(ARGV[2])
+
+-- 原子操作：先增加自身使用计数
+local new_target_self_val = redis.call('INCR', target_self_key)
+local target_borrowed_val = tonumber(redis.call('GET', target_borrowed_key) or 0)
+local new_total = new_target_self_val + target_borrowed_val
+
+-- 检查是否超过限制
+if new_total > target_min then
+  -- 回滚操作
+  redis.call('DECR', target_self_key)
+  return {0, ""}
+end
+
+-- 成功获取
+if ttl > 0 then redis.call('EXPIRE', target_self_key, ttl) end
+return {1, target_self_key}
+
+"""

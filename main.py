@@ -170,31 +170,47 @@ async def get_metrics():
 
         # 1. 预处理：找出谁溢出到了谁
         overflow_consumers = {}
+        target_scenarios = set()
+
         for scenario_id, config in scenario_configs.items():
             overflow_target = config.get("overflow_to_scenario")
             if overflow_target:
                 if overflow_target not in overflow_consumers:
                     overflow_consumers[overflow_target] = []
                 overflow_consumers[overflow_target].append(scenario_id)
+                target_scenarios.add(overflow_target)
 
         # 2. 构造所有需要查询的Redis Keys
-        # keys_to_fetch 的 value 变为元组 (purpose, scenario_id)
-        # purpose: 'load' 表示用于计算总负载; 'borrowed' 表示场景借用了多少
         keys_to_fetch = {}
-        for scenario_id, config in scenario_configs.items():
-            # a. 计算总负载(load)的 Keys
-            main_key = f"{redis_prefix}{{{scenario_id}}}:{scenario_id}"
-            keys_to_fetch[main_key] = ('load', scenario_id)
-            if scenario_id in overflow_consumers:
-                for consumer_id in overflow_consumers[scenario_id]:
-                    overflow_key = f"{redis_prefix}{{{consumer_id}}}:{scenario_id}"
-                    keys_to_fetch[overflow_key] = ('load', scenario_id)
 
-            # b. 计算场景自身借用量(borrowed)的 Key
+        for scenario_id, config in scenario_configs.items():
+            # 判断是否为目标场景（被其他场景借用的场景）
+            is_target_scenario = scenario_id in target_scenarios
             overflow_target = config.get("overflow_to_scenario")
+
+            if is_target_scenario:
+                # 目标场景使用新的键结构
+                tag = scenario_id
+                self_key = f"{redis_prefix}{{{tag}}}:{scenario_id}_self"
+                borrowed_key = f"{redis_prefix}{{{tag}}}:{scenario_id}_borrowed"
+
+                keys_to_fetch[self_key] = ('target_self', scenario_id)
+                keys_to_fetch[borrowed_key] = ('target_borrowed', scenario_id)
+            else:
+                # 非目标场景使用原有键结构
+                if overflow_target:
+                    tag = min(scenario_id, overflow_target)  # 统一tag
+                else:
+                    tag = scenario_id
+
+                main_key = f"{redis_prefix}{{{tag}}}:{scenario_id}"
+                keys_to_fetch[main_key] = ('main', scenario_id)
+
+            # 如果场景有溢出配置，还需要获取借用使用量
             if overflow_target:
-                borrower_key = f"{redis_prefix}{{{scenario_id}}}:{scenario_id}_borrowed_from_{overflow_target}"
-                keys_to_fetch[borrower_key] = ('borrowed', scenario_id)
+                tag = min(scenario_id, overflow_target)
+                borrower_usage_key = f"{redis_prefix}{{{tag}}}:{scenario_id}_borrowed_from_{overflow_target}"
+                keys_to_fetch[borrower_usage_key] = ('borrower_usage', scenario_id)
 
         if not keys_to_fetch:
             return JSONResponse(content={})
@@ -205,44 +221,88 @@ async def get_metrics():
         values = await asyncio.gather(*tasks, return_exceptions=True)
 
         # 4. 聚合计算每个场景的各项指标
-        current_totals = {scenario_id: 0 for scenario_id in scenario_configs}
-        borrowed_values = {scenario_id: 0 for scenario_id in scenario_configs}
+        scenario_metrics = {}
+        for scenario_id in scenario_configs:
+            scenario_metrics[scenario_id] = {
+                'main_usage': 0,  # 主要使用量（min部分）
+                'borrower_usage': 0,  # 借用使用量（extra部分）
+                'target_self_usage': 0,  # 目标场景自身使用量
+                'target_borrowed_usage': 0,  # 目标场景被借用使用量
+                'total_usage': 0  # 总使用量
+            }
 
+        # 处理Redis查询结果
         for i, value in enumerate(values):
             if isinstance(value, Exception) or value is None:
                 continue
 
             key = key_list[i]
-            purpose, target_id = keys_to_fetch[key]
+            purpose, scenario_id = keys_to_fetch[key]
             val = int(value)
 
-            if purpose == 'load':
-                current_totals[target_id] += val
-            elif purpose == 'borrowed':
-                borrowed_values[target_id] = val
+            if purpose == 'main':
+                scenario_metrics[scenario_id]['main_usage'] = val
+            elif purpose == 'borrower_usage':
+                scenario_metrics[scenario_id]['borrower_usage'] = val
+            elif purpose == 'target_self':
+                scenario_metrics[scenario_id]['target_self_usage'] = val
+            elif purpose == 'target_borrowed':
+                scenario_metrics[scenario_id]['target_borrowed_usage'] = val
 
-        # 5. 基于总负载计算最终指标并格式化输出
+        # 5. 计算每个场景的总使用量和最终指标
         for scenario_id, config in scenario_configs.items():
+            metrics = scenario_metrics[scenario_id]
             min_limit = config.get("min", 0)
-            extra_allowance = config.get("extra", 0) if config.get("overflow_to_scenario") else 0
-            max_limit = min_limit + extra_allowance
+            extra_allowance = config.get("extra", 0)
+            overflow_target = config.get("overflow_to_scenario")
+            is_target_scenario = scenario_id in target_scenarios
 
-            current = current_totals[scenario_id]
-            available = max(0, max_limit - current)
+            # 计算总使用量
+            if is_target_scenario:
+                # 目标场景：总使用量 = 自身使用 + 被借用使用
+                total_usage = metrics['target_self_usage'] + metrics['target_borrowed_usage']
+                self_usage = metrics['target_self_usage']
+                borrowed_from_others = metrics['target_borrowed_usage']  # 被其他场景借用的量
+                borrowed_to_others = 0  # 目标场景本身不借用其他场景
+            else:
+                # 普通场景：总使用量 = 主要使用 + 借用使用
+                total_usage = metrics['main_usage'] + metrics['borrower_usage']
+                self_usage = metrics['main_usage']
+                borrowed_from_others = 0
+                borrowed_to_others = metrics['borrower_usage']  # 借用其他场景的量
 
+            # 计算最大容量
+            if overflow_target:
+                max_limit = min_limit + extra_allowance
+            else:
+                max_limit = min_limit
+
+            # 计算可用容量
+            available = max(0, max_limit - total_usage)
+
+            # 确定状态
             status = "available"
-            if current >= max_limit:
+            if total_usage >= max_limit:
                 status = "limited"
-            elif current >= min_limit:
-                status = "overflowing"
+            elif total_usage >= min_limit:
+                if overflow_target:
+                    status = "overflowing"
+                else:
+                    status = "limited"
 
+            # 构建最终指标
             final_metrics[scenario_id] = {
-                "current": current,
-                "borrowed": borrowed_values[scenario_id],  # <-- 新增指标
+                "current": total_usage,
+                "self_usage": self_usage,  # 自身使用量
+                "borrowed_to_others": borrowed_to_others,  # 借用给其他场景的量
+                "borrowed_from_others": borrowed_from_others,  # 被其他场景借用的量
                 "min": min_limit,
                 "max": max_limit,
                 "available": available,
                 "status": status,
+                "is_target_scenario": is_target_scenario,
+                "overflow_to": overflow_target,
+                "consumers": overflow_consumers.get(scenario_id, [])  # 谁在借用这个场景
             }
 
     return final_metrics

@@ -1,0 +1,27 @@
+endpoints:
+  - name: gateway_infer_s1
+    endpoint: /gateway/infer
+    method: POST
+    request_data:
+      prompt: "This is a test for S1"
+      scenario_id: "S1"
+      stream: false
+    headers:
+      Content-Type: application/json
+    concurrent: 21
+    total_requests: 1000
+    timeout: 30
+
+  - name: gateway_infer_s3
+    endpoint: /gateway/infer
+    method: POST
+    request_data:
+      prompt: "This is a test for S3"
+      scenario_id: "S3"
+      stream: false
+    headers:
+      Content-Type: application/json
+    concurrent: 16
+    total_requests: 1000
+    timeout: 30
+

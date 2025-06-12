@@ -7,7 +7,7 @@ import asyncio
 from contextlib import asynccontextmanager
 
 from get_logger import logger
-from lua_scripts import LUA_SCRIPT_ATTEMPT_INCREMENT, LUA_SCRIPT_RELEASE_CONCURRENCY
+from lua_scripts import LUA_SCRIPT_ATTEMPT_INCREMENT, LUA_SCRIPT_RELEASE_CONCURRENCY, LUA_SCRIPT_ATTEMPT_TARGET_SCENARIO
 from config import is_degraded_mode_enabled
 
 # --- 全局变量 ---
@@ -22,6 +22,9 @@ SCRIPT_SHA_ATTEMPT: Optional[str] = None
 
 SCRIPT_SHA_RELEASE: Optional[str] = None
 """释放名额Lua脚本的SHA校验和"""
+
+SCRIPT_SHA_TARGET: Optional[str] = None
+"""目标场景脚本"""
 
 
 class RedisDegradedMode:
@@ -100,17 +103,36 @@ class RedisDegradedMode:
         """降级模式下的获取并发逻辑"""
         async with self.lock:
             scenario_key = args[0]
+            borrower_usage_key = args[1] if len(args) > 1 and args[1] else ""
+
             scenario_min = int(args[numkeys])
+            borrower_extra = int(args[numkeys + 1]) if len(args) > numkeys + 1 else 0
+            overflow_target_min = int(args[numkeys + 2]) if len(args) > numkeys + 2 else 0
+            ttl = int(args[numkeys + 3]) if len(args) > numkeys + 3 else 0
+            main_total_capacity = int(args[numkeys + 4]) if len(args) > numkeys + 4 else scenario_min
 
-            current_val = int(self.store.get(scenario_key, 0))
+            # 获取当前使用量
+            main_val = int(self.store.get(scenario_key, 0))
+            borrower_usage_val = int(self.store.get(borrower_usage_key, 0)) if borrower_usage_key else 0
 
-            # 简化逻辑：只检查是否超过min值
-            if current_val < scenario_min:
-                new_val = current_val + 1
+            # 检查总容量限制
+            total_usage = main_val + borrower_usage_val
+            if total_usage >= main_total_capacity:
+                return [0, "", ""]
+
+            # 尝试使用主场景min容量
+            if main_val < scenario_min:
+                new_val = main_val + 1
                 self.store[scenario_key] = str(new_val)
                 return [1, scenario_key, ""]
-            else:
-                return [0, "", ""]
+
+            # 尝试使用extra容量（通过借用方式）
+            if borrower_usage_key and borrower_usage_val < borrower_extra:
+                new_borrower_val = borrower_usage_val + 1
+                self.store[borrower_usage_key] = str(new_borrower_val)
+                return [2, borrower_usage_key, ""]
+
+            return [0, "", ""]
 
     async def _degraded_release_concurrency(self, numkeys: int, *args):
         """降级模式下的释放并发逻辑"""
@@ -233,19 +255,22 @@ async def get_redis_conn():
             raise redis_exceptions.ConnectionError("Redis连接不可用且降级模式已禁用")
 
 
-async def load_lua_scripts_to_redis(redis_conn) -> Tuple[Optional[str], Optional[str]]:
-    """将Lua脚本加载到Redis并存储SHA校验和 (代码保持不变)"""
-    # ... 此处代码与原文件一致，为简洁省略 ...
-    global SCRIPT_SHA_ATTEMPT, SCRIPT_SHA_RELEASE
+async def load_lua_scripts_to_redis(redis_conn) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """将Lua脚本加载到Redis并存储SHA校验和"""
+    global SCRIPT_SHA_ATTEMPT, SCRIPT_SHA_RELEASE, SCRIPT_SHA_TARGET
+
     if isinstance(redis_conn, RedisDegradedMode):
         SCRIPT_SHA_ATTEMPT = "attempt_sha_degraded"
         SCRIPT_SHA_RELEASE = "release_sha_degraded"
+        SCRIPT_SHA_TARGET = "target_sha_degraded"  # 新增
         logger.info("降级模式：使用模拟的脚本SHA")
-        return SCRIPT_SHA_ATTEMPT, SCRIPT_SHA_RELEASE
+        return SCRIPT_SHA_ATTEMPT, SCRIPT_SHA_RELEASE, SCRIPT_SHA_TARGET
 
     loaded_attempt_sha = SCRIPT_SHA_ATTEMPT
     loaded_release_sha = SCRIPT_SHA_RELEASE
+    loaded_target_sha = SCRIPT_SHA_TARGET  # 新增
 
+    # 加载 ATTEMPT 脚本
     if loaded_attempt_sha is None:
         try:
             loaded_attempt_sha = await redis_conn.script_load(LUA_SCRIPT_ATTEMPT_INCREMENT)
@@ -255,6 +280,7 @@ async def load_lua_scripts_to_redis(redis_conn) -> Tuple[Optional[str], Optional
             logger.error(f"加载 LUA_SCRIPT_ATTEMPT_INCREMENT 失败: {e}")
             loaded_attempt_sha = None
 
+    # 加载 RELEASE 脚本
     if loaded_release_sha is None:
         try:
             loaded_release_sha = await redis_conn.script_load(LUA_SCRIPT_RELEASE_CONCURRENCY)
@@ -264,12 +290,22 @@ async def load_lua_scripts_to_redis(redis_conn) -> Tuple[Optional[str], Optional
             logger.error(f"加载 LUA_SCRIPT_RELEASE_CONCURRENCY 失败: {e}")
             loaded_release_sha = None
 
-    return loaded_attempt_sha, loaded_release_sha
+    # 加载 TARGET 脚本（新增）
+    if loaded_target_sha is None:
+        try:
+            loaded_target_sha = await redis_conn.script_load(LUA_SCRIPT_ATTEMPT_TARGET_SCENARIO)
+            SCRIPT_SHA_TARGET = loaded_target_sha
+            logger.info(f"已加载 LUA_SCRIPT_ATTEMPT_TARGET_SCENARIO SHA: {loaded_target_sha}")
+        except Exception as e:
+            logger.error(f"加载 LUA_SCRIPT_ATTEMPT_TARGET_SCENARIO 失败: {e}")
+            loaded_target_sha = None
+
+    return loaded_attempt_sha, loaded_release_sha, loaded_target_sha
 
 
-async def get_loaded_script_shas() -> Tuple[Optional[str], Optional[str]]:
+async def get_loaded_script_shas() -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """获取已加载的Lua脚本的SHA校验和"""
-    return SCRIPT_SHA_ATTEMPT, SCRIPT_SHA_RELEASE
+    return SCRIPT_SHA_ATTEMPT, SCRIPT_SHA_RELEASE, SCRIPT_SHA_TARGET
 
 
 # 兼容性别名
