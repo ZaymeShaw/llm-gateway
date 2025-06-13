@@ -189,7 +189,7 @@ async def get_metrics():
             overflow_target = config.get("overflow_to_scenario")
 
             if is_target_scenario:
-                # 目标场景使用新的键结构
+                # 目标场景使用自身ID作为tag
                 tag = scenario_id
                 self_key = f"{redis_prefix}{{{tag}}}:{scenario_id}_self"
                 borrowed_key = f"{redis_prefix}{{{tag}}}:{scenario_id}_borrowed"
@@ -197,9 +197,9 @@ async def get_metrics():
                 keys_to_fetch[self_key] = ('target_self', scenario_id)
                 keys_to_fetch[borrowed_key] = ('target_borrowed', scenario_id)
             else:
-                # 非目标场景使用原有键结构
+                # 非目标场景：修复tag逻辑
                 if overflow_target:
-                    tag = min(scenario_id, overflow_target)  # 统一tag
+                    tag = overflow_target  # 使用目标场景ID作为tag
                 else:
                     tag = scenario_id
 
@@ -208,7 +208,7 @@ async def get_metrics():
 
             # 如果场景有溢出配置，还需要获取借用使用量
             if overflow_target:
-                tag = min(scenario_id, overflow_target)
+                tag = overflow_target  # 使用目标场景ID作为tag
                 borrower_usage_key = f"{redis_prefix}{{{tag}}}:{scenario_id}_borrowed_from_{overflow_target}"
                 keys_to_fetch[borrower_usage_key] = ('borrower_usage', scenario_id)
 
@@ -257,25 +257,26 @@ async def get_metrics():
             overflow_target = config.get("overflow_to_scenario")
             is_target_scenario = scenario_id in target_scenarios
 
-            # 计算总使用量
+            # 修正：计算总使用量和各项指标
             if is_target_scenario:
                 # 目标场景：总使用量 = 自身使用 + 被借用使用
-                total_usage = metrics['target_self_usage'] + metrics['target_borrowed_usage']
                 self_usage = metrics['target_self_usage']
-                borrowed_from_others = metrics['target_borrowed_usage']  # 被其他场景借用的量
-                borrowed_to_others = 0  # 目标场景本身不借用其他场景
-            else:
-                # 普通场景：总使用量 = 主要使用 + 借用使用
-                total_usage = metrics['main_usage'] + metrics['borrower_usage']
-                self_usage = metrics['main_usage']
+                being_borrowed_by_others = metrics['target_borrowed_usage']  # 被其他场景借用的量
+                total_usage = self_usage + being_borrowed_by_others
+
+                # 目标场景本身不向外借用
                 borrowed_from_others = 0
-                borrowed_to_others = metrics['borrower_usage']  # 借用其他场景的量
+            else:
+                # 普通场景：计算自身使用和从其他场景借用的量
+                self_usage = metrics['main_usage']  # 使用自己min部分的量
+                borrowed_from_others = metrics['borrower_usage']  # 从其他场景借用的量（extra部分）
+                total_usage = self_usage + borrowed_from_others
+
+                # 普通场景不被其他场景借用
+                being_borrowed_by_others = 0
 
             # 计算最大容量
-            if overflow_target:
-                max_limit = min_limit + extra_allowance
-            else:
-                max_limit = min_limit
+            max_limit = min_limit + extra_allowance
 
             # 计算可用容量
             available = max(0, max_limit - total_usage)
@@ -285,7 +286,7 @@ async def get_metrics():
             if total_usage >= max_limit:
                 status = "limited"
             elif total_usage >= min_limit:
-                if overflow_target:
+                if overflow_target and not is_target_scenario:
                     status = "overflowing"
                 else:
                     status = "limited"
@@ -294,8 +295,8 @@ async def get_metrics():
             final_metrics[scenario_id] = {
                 "current": total_usage,
                 "self_usage": self_usage,  # 自身使用量
-                "borrowed_to_others": borrowed_to_others,  # 借用给其他场景的量
-                "borrowed_from_others": borrowed_from_others,  # 被其他场景借用的量
+                "borrowed_from_others": borrowed_from_others,  # 从其他场景借用的量
+                "being_borrowed_by_others": being_borrowed_by_others,  # 被其他场景借用的量
                 "min": min_limit,
                 "max": max_limit,
                 "available": available,

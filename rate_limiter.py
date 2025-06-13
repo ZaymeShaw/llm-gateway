@@ -120,8 +120,12 @@ class RateLimiter:
                     default_ttl, raise_on_limit_flag, current_script_sha_target
                 )
 
-            # 使用统一tag确保Redis Cluster兼容性
-            tag = await self.get_unified_tag(original_scenario_id, overflow_scenario_id_cfg)
+            # 修复：使用目标场景作为统一tag，确保所有借用同一目标的场景使用相同的键
+            if overflow_scenario_id_cfg:
+                tag = overflow_scenario_id_cfg  # 使用目标场景ID作为tag
+            else:
+                tag = original_scenario_id
+
             scenario_key = f"{redis_prefix}{{{tag}}}:{original_scenario_id}"
             borrower_usage_key = f"{redis_prefix}{{{tag}}}:{original_scenario_id}_borrowed_from_{overflow_scenario_id_cfg}"
 
@@ -255,28 +259,6 @@ class RateLimiter:
                 raise e
         except HTTPException as e:
             raise e
-        except Exception as e:
-            logger.error(f"速率限制评估失败: {e}")
-            return {
-                "status": "acquired",
-                "original_scenario_id": original_scenario_id,
-                "effective_scenario_id": "",
-                "keys_to_release": []
-            }
-
-
-
-        except redis_exceptions.NoScriptError:
-            logger.error("NoScriptError: Lua脚本可能已从Redis中刷新")
-            try:
-                async with get_redis_conn() as conn:
-                    if not isinstance(conn, RedisDegradedMode):
-                        await load_lua_scripts_to_redis(conn)  # 现在会加载所有三个脚本
-                        logger.info("成功重新加载所有Lua脚本")
-
-            except Exception as e:
-                logger.error(f"重新加载脚本失败: {e}")
-                raise e
         except Exception as e:
             logger.error(f"速率限制评估失败: {e}")
             return {

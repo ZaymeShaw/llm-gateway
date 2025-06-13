@@ -25,3 +25,28 @@ endpoints:
     total_requests: 1000
     timeout: 30
 
+  - name: gateway_infer_s4
+    endpoint: /gateway/infer
+    method: POST
+    request_data:
+      prompt: "This is a test for S4"
+      scenario_id: "S4"
+      stream: false
+    headers:
+      Content-Type: application/json
+    concurrent: 5
+    total_requests: 1000
+    timeout: 30
+
+  - name: gateway_infer_s5
+    endpoint: /gateway/infer
+    method: POST
+    request_data:
+      prompt: "This is a test for S5"
+      scenario_id: "S5"
+      stream: false
+    headers:
+      Content-Type: application/json
+    concurrent: 15
+    total_requests: 1000
+    timeout: 30

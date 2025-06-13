@@ -21,16 +21,18 @@
       "enable_rate_limit": true
     },
     "S4": {
-      "min": 0,
+      "min": 5,
       "extra": 0,
       "raise_on_limit": true,
-      "enable_rate_limit": false
+      "enable_rate_limit": true,
+      "overflow_to_scenario": "S2"
     },
     "S5": {
       "min": 10,
-      "extra": 0,
-      "raise_on_limit": false,
-      "enable_rate_limit": false
+      "extra": 5,
+      "raise_on_limit": true,
+      "enable_rate_limit": true,
+      "overflow_to_scenario": "S2"
     }
   },
   "REDIS_URL": "redis://localhost:6379",
