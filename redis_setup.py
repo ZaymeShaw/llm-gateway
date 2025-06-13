@@ -1,4 +1,4 @@
-# depends/redis_setup.py
+# llm-gateway/redis_setup.py
 import redis.asyncio as aioredis
 from redis.asyncio.cluster import RedisCluster, ClusterNode
 from redis import exceptions as redis_exceptions

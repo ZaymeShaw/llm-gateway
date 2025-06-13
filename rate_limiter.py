@@ -1,13 +1,12 @@
 # llm-gateway/rate_limiter.py
-import traceback
 from typing import Dict, Any, List, Tuple
 
 from fastapi import HTTPException, status
 from redis import exceptions as redis_exceptions
 
-from get_logger import logger
 from config import get_scenario_configs, get_redis_key_custom_prefix, \
-    get_default_redis_key_ttl_seconds, load_config_if_changed, is_degraded_mode_enabled
+    get_default_redis_key_ttl_seconds, is_degraded_mode_enabled
+from get_logger import logger
 from redis_setup import get_redis_conn, load_lua_scripts_to_redis, get_loaded_script_shas, RedisDegradedMode
 
 

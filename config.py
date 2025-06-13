@@ -1,4 +1,4 @@
-# depends/config.py
+# llm-gateway/config.py
 import json
 import os
 from typing import Dict, Any, List, Optional
