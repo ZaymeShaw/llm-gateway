@@ -1,13 +1,18 @@
 # llm-gateway/config.py
 import json
 import os
+import threading
+import time
 from typing import Dict, Any, List, Optional
 
 from get_logger import logger
 
 _config_data_store: Dict[str, Any] = {}
 _last_config_mtime: float = 0.0
+_last_check_time: float = 0.0
 _default_config_file_path: str = "./config.json"
+_check_interval: float = 5.0  # 5秒内不重复检查
+_config_lock = threading.RLock()  # 使用可重入锁
 
 # --- 默认配置 ---
 DEFAULT_CONFIG = {
@@ -29,6 +34,7 @@ def get_redis_cluster_hash_tag() -> Optional[str]:
     """获取Redis集群模式下使用的哈希标签"""
     load_config_if_changed(_CONFIG_FILE_PATH_TO_USE)
     return _config_data_store.get("REDIS_CLUSTER_HASH_TAG", DEFAULT_CONFIG["REDIS_CLUSTER_HASH_TAG"])
+
 
 def _get_effective_config_path(file_path: str = None) -> str:
     """确定有效的配置路径，考虑pytest环境"""
@@ -79,28 +85,89 @@ def _do_load_config(file_path: str) -> None:
             logger.info("由于初次加载时发生OS错误，已加载默认配置")
 
 
-def load_config_if_changed(file_path: str = None) -> None:
-    """检查配置文件是否已更改，并在必要时重新加载"""
-    global _last_config_mtime, _config_data_store
+# def load_config_if_changed(file_path: str = None) -> None:
+#     """检查配置文件是否已更改，并在必要时重新加载"""
+#     global _last_config_mtime, _config_data_store
+#
+#     effective_path = _get_effective_config_path(file_path)
+#
+#     if not os.path.exists(effective_path):
+#         if _last_config_mtime != 0 or not _config_data_store:
+#             logger.warning(f"配置文件 {effective_path} 未找到或已消失")
+#             _do_load_config(effective_path)
+#         return
+#
+#     try:
+#         current_mtime = os.path.getmtime(effective_path)
+#     except OSError as e:
+#         logger.error(f"无法获取 {effective_path} 的修改时间: {e}")
+#         return
+#
+#     if current_mtime > _last_config_mtime or not _config_data_store:
+#         action = "初始加载" if not _config_data_store else "重新加载"
+#         logger.info(f"检测到配置更改，正在{action}")
+#         _do_load_config(effective_path)
 
-    effective_path = _get_effective_config_path(file_path)
+def load_config_if_changed(file_path: str = None, force_check: bool = False) -> None:
+    """检查配置文件是否已更改，并在必要时重新加载
+    Args:
+        file_path: 配置文件路径
+        force_check: 是否强制检查，忽略时间间隔限制
+    """
+    global _last_config_mtime, _config_data_store, _last_check_time
 
-    if not os.path.exists(effective_path):
-        if _last_config_mtime != 0 or not _config_data_store:
-            logger.warning(f"配置文件 {effective_path} 未找到或已消失")
+    current_time = time.time()
+
+    # 如果不是强制检查，且距离上次检查时间小于间隔，直接返回
+    if not force_check and (current_time - _last_check_time) < _check_interval:
+        return
+
+    with _config_lock:
+        # 双重检查锁定模式
+        if not force_check and (current_time - _last_check_time) < _check_interval:
+            return
+
+        _last_check_time = current_time
+        effective_path = _get_effective_config_path(file_path)
+
+        if not os.path.exists(effective_path):
+            if _last_config_mtime != 0 or not _config_data_store:
+                logger.warning(f"配置文件 {effective_path} 未找到或已消失")
+                _do_load_config(effective_path)
+            return
+
+        try:
+            current_mtime = os.path.getmtime(effective_path)
+        except OSError as e:
+            logger.error(f"无法获取 {effective_path} 的修改时间: {e}")
+            return
+
+        if current_mtime > _last_config_mtime or not _config_data_store:
+            action = "初始加载" if not _config_data_store else "重新加载"
+            logger.info(f"检测到配置更改，正在{action}")
             _do_load_config(effective_path)
-        return
 
-    try:
-        current_mtime = os.path.getmtime(effective_path)
-    except OSError as e:
-        logger.error(f"无法获取 {effective_path} 的修改时间: {e}")
-        return
 
-    if current_mtime > _last_config_mtime or not _config_data_store:
-        action = "初始加载" if not _config_data_store else "重新加载"
-        logger.info(f"检测到配置更改，正在{action}")
-        _do_load_config(effective_path)
+def set_config_check_interval(interval: float) -> None:
+    """设置配置检查间隔（秒）"""
+    global _check_interval
+    _check_interval = max(1.0, interval)  # 最小1秒
+    logger.info(f"配置检查间隔设置为: {_check_interval}秒")
+
+
+def force_reload_config(file_path: str = None) -> None:
+    """强制重新加载配置，忽略时间间隔限制"""
+    load_config_if_changed(file_path, force_check=True)
+
+
+def get_config_last_update_time() -> float:
+    """获取配置最后更新时间"""
+    return _last_config_mtime
+
+
+def get_config_check_interval() -> float:
+    """获取当前配置检查间隔"""
+    return _check_interval
 
 
 # --- 访问器函数 ---
