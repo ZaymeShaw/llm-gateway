@@ -56,12 +56,21 @@ if borrower_usage_val >= borrower_extra then
 end
 
 -- 步骤 6: 检查溢出目标场景的容量
--- 使用原子操作防止竞态条件
-local new_overflow_target_borrowed_val = redis.call('INCR', overflow_target_borrowed_key)
+-- 改进的原子操作：先检查再增加，避免不必要的回滚
 local overflow_target_self_val = tonumber(redis.call('GET', overflow_target_self_key) or 0)
+local current_overflow_target_borrowed_val = tonumber(redis.call('GET', overflow_target_borrowed_key) or 0)
+local current_overflow_total = overflow_target_self_val + current_overflow_target_borrowed_val
+
+-- 检查是否还有可用容量
+if current_overflow_total >= overflow_target_min then
+    return {0, "", ""}
+end
+
+-- 原子操作：同时增加目标场景borrowed计数和借用方计数
+local new_overflow_target_borrowed_val = redis.call('INCR', overflow_target_borrowed_key)
 local new_overflow_total = overflow_target_self_val + new_overflow_target_borrowed_val
 
--- 如果增量后超过目标场景限制，回滚
+-- 双重检查：如果增量后超过限制，回滚并返回失败
 if new_overflow_total > overflow_target_min then
     redis.call('DECR', overflow_target_borrowed_key)
     return {0, "", ""}

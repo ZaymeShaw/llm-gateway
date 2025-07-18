@@ -119,16 +119,19 @@ class RateLimiter:
                     default_ttl, raise_on_limit_flag, current_script_sha_target
                 )
 
-            # 修复：使用目标场景作为统一tag，确保所有借用同一目标的场景使用相同的键
+            # 统一键命名策略：所有相关键使用相同的hash tag
             if overflow_scenario_id_cfg:
-                tag = overflow_scenario_id_cfg  # 使用目标场景ID作为tag
+                # 使用目标场景ID作为统一tag，确保所有借用同一目标的场景使用相同的键槽
+                tag = overflow_scenario_id_cfg
             else:
                 tag = original_scenario_id
 
+            # 主场景自身使用的键
             scenario_key = f"{redis_prefix}{{{tag}}}:{original_scenario_id}"
-            borrower_usage_key = f"{redis_prefix}{{{tag}}}:{original_scenario_id}_borrowed_from_{overflow_scenario_id_cfg}"
+            # 借用方使用量追踪键
+            borrower_usage_key = f"{redis_prefix}{{{tag}}}:{original_scenario_id}_borrowed_from_{overflow_scenario_id_cfg}" if overflow_scenario_id_cfg else ""
 
-            # 修改键结构：区分目标场景的自身使用和被借用使用
+            # 目标场景的键结构
             overflow_target_self_key = ""
             overflow_target_borrowed_key = ""
             borrower_extra_allowance = 0
@@ -136,6 +139,7 @@ class RateLimiter:
 
             if overflow_scenario_id_cfg and overflow_scenario_id_cfg in scenario_configs:
                 borrower_extra_allowance = config.get("extra", 0)
+                # 确保目标场景键使用相同的tag
                 overflow_target_self_key = f"{redis_prefix}{{{tag}}}:{overflow_scenario_id_cfg}_self"
                 overflow_target_borrowed_key = f"{redis_prefix}{{{tag}}}:{overflow_scenario_id_cfg}_borrowed"
 
@@ -298,6 +302,7 @@ class RateLimiter:
                                               target_script_sha: str) -> Dict[str, Any]:
         """处理目标场景自身的请求"""
         try:
+            # 使用与主逻辑相同的键命名策略
             tag = scenario_id  # 目标场景使用自身ID作为tag
             target_self_key = f"{redis_prefix}{{{tag}}}:{scenario_id}_self"
             target_borrowed_key = f"{redis_prefix}{{{tag}}}:{scenario_id}_borrowed"
