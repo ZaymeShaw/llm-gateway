@@ -3,9 +3,9 @@ import asyncio
 import json
 import traceback
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator
+from typing import AsyncGenerator, List, Optional, Dict
 
-from fastapi import FastAPI, Request, status as _status, HTTPException, BackgroundTasks
+from fastapi import FastAPI, Request, status as _status, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.openapi.docs import get_swagger_ui_html, get_redoc_html
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -20,6 +20,84 @@ from redis_setup import (
     init_redis_cluster, get_redis_conn, load_lua_scripts_to_redis,
     shutdown_redis_connection, RedisDegradedMode
 )
+
+
+class ConcurrencyContext:
+    """并发槽上下文管理器"""
+    def __init__(self):
+        self.acquired_keys: List[str] = []
+        self.limiter_instance: Optional[RateLimiter] = None
+        self.scenario_id: str = ""
+        self.acquired_info: Optional[Dict] = None
+        self.is_released: bool = False
+
+
+async def _cleanup_concurrency(ctx: ConcurrencyContext):
+    """统一的并发槽清理函数"""
+    if ctx.is_released or not ctx.acquired_keys or not ctx.limiter_instance:
+        return
+    
+    try:
+        await ctx.limiter_instance.release_concurrency(ctx.acquired_keys)
+        logger.info(f"已释放并发槽: {ctx.scenario_id}, keys: {ctx.acquired_keys}")
+        ctx.is_released = True
+        ctx.acquired_keys.clear()
+    except Exception as e:
+        logger.error(f"释放并发槽失败: {e}")
+
+
+async def _create_stream_generator(request: Request, body_data: InferRequest, acquired_info: Dict):
+    """创建带清理功能的流式生成器"""
+    # 安全检查：确保上下文存在
+    if not hasattr(request.state, 'concurrency_ctx'):
+        logger.warning("流式生成器中上下文未初始化，手动创建")
+        request.state.concurrency_ctx = ConcurrencyContext()
+    
+    ctx = request.state.concurrency_ctx
+    
+    try:
+        effective_scenario_id = acquired_info.get("effective_scenario_id")
+        original_scenario_id = acquired_info.get("original_scenario_id")
+        acquisition_status = acquired_info.get("status", "unknown")
+        
+        # 实时检查Redis健康状态用于响应
+        redis_is_currently_healthy = True
+        if acquisition_status.endswith("_bypassed"):
+            redis_is_currently_healthy = False
+
+        response_payload_base = {
+            "original_scenario_id": original_scenario_id,
+            "effective_scenario_id": effective_scenario_id,
+            "user_prompt": body_data.user_prompt,
+            "acquisition_status": acquisition_status,
+            "redis_healthy": redis_is_currently_healthy,
+            "rate_limit_bypassed": acquisition_status.endswith("_bypassed")
+        }
+
+        if acquired_info.get("message"):
+            response_payload_base["rate_limit_message"] = acquired_info["message"]
+        
+        for i in range(10):
+            # 检查客户端是否断开
+            if await request.is_disconnected():
+                logger.warning(f"客户端断开连接，场景: {body_data.scenario_id}")
+                break
+                
+            await asyncio.sleep(0.5)
+            chunk_data = response_payload_base.copy()
+            chunk_data["message"] = (
+                f"有效场景 {effective_scenario_id} "
+                f"(原始场景: {original_scenario_id}) 处理成功。数据块 {i + 1}"
+            )
+            yield json.dumps(chunk_data, ensure_ascii=False)
+            
+    except Exception as e:
+        logger.error(f"流式响应异常: {e}")
+        raise
+    finally:
+        # 流式响应结束时立即释放
+        await _cleanup_concurrency(ctx)
+        logger.info(f"流式响应结束，已释放并发槽: {body_data.scenario_id}")
 
 
 @asynccontextmanager
@@ -99,23 +177,23 @@ async def redoc_html() -> HTMLResponse:
 limiter = RateLimiter()
 
 
-async def release_background_task(
-        limiter_instance: RateLimiter,
-        acquired_info: dict,
-        scenario_id_for_log: str
-):
-    """后台释放并发槽的任务"""
-    if acquired_info and acquired_info.get("keys_to_release"):
-        try:
-            await limiter_instance.release_concurrency(acquired_info["keys_to_release"])
-            logger.info(
-                f"后台任务：已释放键 {acquired_info['keys_to_release']} "
-                f"(场景: '{scenario_id_for_log}')"
-            )
-        except Exception as e:
-            logger.error(f"后台释放任务失败: {e}")
-    else:
-        logger.debug(f"后台任务：场景 '{scenario_id_for_log}' 没有需要释放的键")
+@app.middleware("http")
+async def concurrency_cleanup_middleware(request: Request, call_next):
+    """并发槽清理中间件 - 确保在任何情况下都能正确释放并发槽"""
+    # 初始化并发上下文
+    request.state.concurrency_ctx = ConcurrencyContext()
+    
+    try:
+        response = await call_next(request)
+        return response
+    except Exception as e:
+        # 异常时释放
+        logger.error(f"请求处理异常，正在清理并发槽: {e}")
+        await _cleanup_concurrency(request.state.concurrency_ctx)
+        raise
+    finally:
+        # 确保最终释放（双重保障）
+        await _cleanup_concurrency(request.state.concurrency_ctx)
 
 
 @app.get("/health")
@@ -310,24 +388,22 @@ async def get_metrics():
 
 
 @app.post("/gateway/infer")
-async def process_item_manual_control(
-        request: Request,
-        body_data: InferRequest,
-        background_tasks: BackgroundTasks
-):
-    """主要的推理端点"""
-    acquired_info = None
+async def process_item_manual_control(request: Request, body_data: InferRequest):
+    """主要的推理端点 - 使用中间件管理并发槽"""
+    # 安全检查：确保中间件已经初始化上下文
+    if not hasattr(request.state, 'concurrency_ctx'):
+        logger.warning("中间件上下文未初始化，手动创建")
+        request.state.concurrency_ctx = ConcurrencyContext()
+    
+    ctx = request.state.concurrency_ctx
+    
     try:
+        # 获取并发槽并注册到上下文
         acquired_info = await limiter.acquire_concurrency(body_data.scenario_id)
-
-        # 添加后台释放任务
-        if acquired_info.get("keys_to_release"):
-            background_tasks.add_task(
-                release_background_task,
-                limiter,
-                acquired_info,
-                body_data.scenario_id
-            )
+        ctx.acquired_info = acquired_info
+        ctx.acquired_keys = acquired_info.get("keys_to_release", [])
+        ctx.limiter_instance = limiter
+        ctx.scenario_id = body_data.scenario_id
 
         effective_scenario_id = acquired_info.get("effective_scenario_id")
         original_scenario_id = acquired_info.get("original_scenario_id")
@@ -338,47 +414,37 @@ async def process_item_manual_control(
             f"effective_scenario_id='{effective_scenario_id}', status='{acquisition_status}'"
         )
 
-        # 实时检查Redis健康状态用于响应
-        redis_is_currently_healthy = True
-        if acquisition_status.endswith("_bypassed"):
-            redis_is_currently_healthy = False
-
-        response_payload_base = {
-            "original_scenario_id": original_scenario_id,
-            "effective_scenario_id": effective_scenario_id,
-            "user_prompt": body_data.user_prompt,
-            "acquisition_status": acquisition_status,
-            "redis_healthy": redis_is_currently_healthy,
-            "rate_limit_bypassed": acquisition_status.endswith("_bypassed")
-        }
-
-        if acquired_info.get("message"):
-            response_payload_base["rate_limit_message"] = acquired_info["message"]
-
         if body_data.stream:
-            async def gen():
-                try:
-                    for i in range(10):
-                        await asyncio.sleep(0.5)
-                        chunk_data = response_payload_base.copy()
-                        chunk_data["message"] = (
-                            f"有效场景 {effective_scenario_id} "
-                            f"(原始场景: {original_scenario_id}) 处理成功。数据块 {i + 1}"
-                        )
-                        yield json.dumps(chunk_data, ensure_ascii=False)
-                finally:
-                    logger.debug(
-                        f"推断接口流式响应结束：original_scenario_id='{original_scenario_id}'"
-                    )
-
-            return EventSourceResponse(gen(), media_type="text/event-stream")
-        else:
-            await asyncio.sleep(5)
-            final_data = response_payload_base.copy()
-            final_data["message"] = (
-                f"有效场景 {effective_scenario_id} "
-                f"(原始场景: {original_scenario_id}) 处理成功。"
+            # 流式响应：使用带清理功能的生成器
+            return EventSourceResponse(
+                _create_stream_generator(request, body_data, acquired_info),
+                media_type="text/event-stream"
             )
+        else:
+            # 非流式响应：处理完成后由中间件自动释放
+            await asyncio.sleep(5)
+            
+            # 实时检查Redis健康状态用于响应
+            redis_is_currently_healthy = True
+            if acquisition_status.endswith("_bypassed"):
+                redis_is_currently_healthy = False
+
+            final_data = {
+                "original_scenario_id": original_scenario_id,
+                "effective_scenario_id": effective_scenario_id,
+                "user_prompt": body_data.user_prompt,
+                "acquisition_status": acquisition_status,
+                "redis_healthy": redis_is_currently_healthy,
+                "rate_limit_bypassed": acquisition_status.endswith("_bypassed"),
+                "message": (
+                    f"有效场景 {effective_scenario_id} "
+                    f"(原始场景: {original_scenario_id}) 处理成功。"
+                )
+            }
+
+            if acquired_info.get("message"):
+                final_data["rate_limit_message"] = acquired_info["message"]
+
             return final_data
 
     except HTTPException:

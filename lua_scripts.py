@@ -36,55 +36,66 @@ if main_total_usage >= main_total_capacity then
     return {0, "", ""}
 end
 
--- 步骤 3: 尝试使用主场景自身的容量 (min部分)
-if main_val < main_min then
-    redis.call('INCR', main_key)
-    if ttl > 0 then redis.call('EXPIRE', main_key, ttl) end
-    return {1, main_key, ""}
+-- 步骤 3: 原子性min分配 - 先增加再检查，确保真正的原子性
+-- 计算理想的min使用量：基于当前总使用量按比例分配
+local ideal_min_usage = 0
+if main_total_capacity > 0 then
+    -- 计算min应该承担的比例
+    local min_ratio = main_min / main_total_capacity
+    -- 基于当前总使用量计算理想的min使用量
+    ideal_min_usage = math.min(main_min, math.ceil((main_total_usage + 1) * min_ratio))
 end
 
--- 步骤 4: 主场景min容量已满，但总容量未满，检查是否可以借用
+-- 原子性操作：先尝试增加min使用量
+local new_main_val = redis.call('INCR', main_key)
+
+-- 检查增加后是否符合比例分配条件和min限制
+if new_main_val <= ideal_min_usage and new_main_val <= main_min then
+    -- 符合条件，成功分配到min
+    if ttl > 0 then redis.call('EXPIRE', main_key, ttl) end
+    return {1, main_key, ""}
+else
+    -- 不符合条件，立即回滚
+    redis.call('DECR', main_key)
+    -- 继续尝试extra分配
+end
+
+-- 步骤 4: min分配失败，检查是否可以借用extra
 if borrower_usage_key == "" or overflow_target_self_key == "" or overflow_target_borrowed_key == "" then
     -- 没有配置溢出场景，无法继续
     return {0, "", ""}
 end
 
--- 步骤 5: 检查借用方是否还有额度（extra部分）
-if borrower_usage_val >= borrower_extra then
-    -- 借用额度已用完
+-- 步骤 5: 原子性extra分配
+-- 先尝试增加borrower_usage_key
+local new_borrower_usage_val = redis.call('INCR', borrower_usage_key)
+
+-- 检查是否超过extra限制
+if new_borrower_usage_val <= borrower_extra then
+    -- extra额度足够，尝试增加目标场景的borrowed计数
+    local new_overflow_target_borrowed_val = redis.call('INCR', overflow_target_borrowed_key)
+    local overflow_target_self_val = tonumber(redis.call('GET', overflow_target_self_key) or 0)
+    local new_overflow_total = overflow_target_self_val + new_overflow_target_borrowed_val
+    
+    -- 检查目标场景是否还有容量
+    if new_overflow_total <= overflow_target_min then
+        -- 成功分配到extra
+        if ttl > 0 then 
+            redis.call('EXPIRE', borrower_usage_key, ttl)
+            redis.call('EXPIRE', overflow_target_borrowed_key, ttl)
+        end
+        return {2, borrower_usage_key, overflow_target_borrowed_key}
+    else
+        -- 目标场景容量不足，回滚两个操作
+        redis.call('DECR', overflow_target_borrowed_key)
+        redis.call('DECR', borrower_usage_key)
+        return {0, "", ""}
+    end
+else
+    -- extra额度不足，回滚borrower_usage_key
+    redis.call('DECR', borrower_usage_key)
     return {0, "", ""}
 end
-
--- 步骤 6: 检查溢出目标场景的容量
--- 改进的原子操作：先检查再增加，避免不必要的回滚
-local overflow_target_self_val = tonumber(redis.call('GET', overflow_target_self_key) or 0)
-local current_overflow_target_borrowed_val = tonumber(redis.call('GET', overflow_target_borrowed_key) or 0)
-local current_overflow_total = overflow_target_self_val + current_overflow_target_borrowed_val
-
--- 检查是否还有可用容量
-if current_overflow_total >= overflow_target_min then
-    return {0, "", ""}
-end
-
--- 原子操作：同时增加目标场景borrowed计数和借用方计数
-local new_overflow_target_borrowed_val = redis.call('INCR', overflow_target_borrowed_key)
-local new_overflow_total = overflow_target_self_val + new_overflow_target_borrowed_val
-
--- 双重检查：如果增量后超过限制，回滚并返回失败
-if new_overflow_total > overflow_target_min then
-    redis.call('DECR', overflow_target_borrowed_key)
-    return {0, "", ""}
-end
-
--- 步骤 7: 成功通过溢出获取并发，更新借用方计数
-redis.call('INCR', borrower_usage_key)
-if ttl > 0 then 
-    redis.call('EXPIRE', borrower_usage_key, ttl)
-    redis.call('EXPIRE', overflow_target_borrowed_key, ttl)
-end
-
--- 返回码 2: 通过溢出成功
-return {2, borrower_usage_key, overflow_target_borrowed_key}
 
 """
 
